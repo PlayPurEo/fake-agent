@@ -49,3 +49,29 @@ public class ChatController {
     private LlmService llmService;
 }
 ```
+
+## 4. Service 接口入参使用外层对象透传
+
+Service 接口方法统一接收外层请求对象（DTO / Request），**不要拆成多个基础类型参数**。
+新增字段时只改对象类，不改 Service 接口签名。
+
+示例：
+
+```java
+public interface CaseTaskService {
+
+    Flux<LlmChunk> review(CaseTaskRequest request);
+}
+```
+
+## 5. Maven 多模块结构
+
+后端采用 Maven 多模块，父 pom 为 `packaging=pom`，子模块固定为：
+
+- `fake-agent-service`：Service 接口与共享 model（DTO / 枚举 / LLM 消息对象）
+- `fake-agent-dao`：数据访问层占位
+- `fake-agent-service-impl`：Service 实现、配置类
+- `fake-agent-web`：Controller 与 HTTP 接口
+- `fake-agent-app`：启动类、`application.yml`、`skills` 资源，打包成可执行 jar
+
+新增代码按上述职责放入对应模块，不要重新堆回父模块。

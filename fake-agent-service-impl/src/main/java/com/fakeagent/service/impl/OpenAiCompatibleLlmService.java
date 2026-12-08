@@ -51,13 +51,31 @@ public class OpenAiCompatibleLlmService implements LlmService {
 
     @Override
     public Flux<LlmChunk> streamChat(String prompt, String profileName) {
+        List<OpenAiChatRequest.Message> messages = List.of(
+                OpenAiChatRequest.Message.builder().role("user").content(prompt).build());
+        return stream(messages, profileName);
+    }
+
+    @Override
+    public Flux<LlmChunk> streamChatWithSystem(String systemPrompt) {
+        return streamChatWithSystem(systemPrompt, properties.getDefaultProfile());
+    }
+
+    @Override
+    public Flux<LlmChunk> streamChatWithSystem(String systemPrompt, String profileName) {
+        List<OpenAiChatRequest.Message> messages = List.of(
+                OpenAiChatRequest.Message.builder().role("system").content(systemPrompt).build(),
+                OpenAiChatRequest.Message.builder().role("user").content("").build());
+        return stream(messages, profileName);
+    }
+
+    private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName) {
         LlmProperties.Profile profile = properties.requireProfile(profileName);
         String uri = trimTrailingSlash(profile.getBaseUrl()) + "/chat/completions";
 
         OpenAiChatRequest request = OpenAiChatRequest.builder()
                 .model(profile.getModelName())
-                .messages(List.of(
-                        OpenAiChatRequest.Message.builder().role("user").content(prompt).build()))
+                .messages(messages)
                 .stream(true)
                 .build();
 

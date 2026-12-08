@@ -14,8 +14,17 @@
     <groupId>com.fakeagent</groupId>
     <artifactId>fake-agent</artifactId>
     <version>0.0.1-SNAPSHOT</version>
+    <packaging>pom</packaging>
     <name>fake-agent</name>
     <description>Fake Agent - streaming LLM chat on Spring Boot</description>
+
+    <modules>
+        <module>fake-agent-service</module>
+        <module>fake-agent-dao</module>
+        <module>fake-agent-service-impl</module>
+        <module>fake-agent-web</module>
+        <module>fake-agent-app</module>
+    </modules>
 
     <properties>
         <java.version>11</java.version>
@@ -23,27 +32,6 @@
         <!-- 本机用 JDK 25 编译，Boot 2.7 默认管理的 Lombok 版本过旧，显式升级 -->
         <lombok.version>1.18.48</lombok.version>
     </properties>
-
-    <dependencies>
-        <!-- WebFlux: 支持响应式流式输出（SSE） -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-webflux</artifactId>
-        </dependency>
-
-        <!-- 对象类统一使用 Lombok 生成 getter/setter/构造器 -->
-        <dependency>
-            <groupId>org.projectlombok</groupId>
-            <artifactId>lombok</artifactId>
-            <optional>true</optional>
-        </dependency>
-
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-test</artifactId>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
 
     <build>
         <plugins>
@@ -59,10 +47,6 @@
                         </path>
                     </annotationProcessorPaths>
                 </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-maven-plugin</artifactId>
             </plugin>
         </plugins>
     </build>

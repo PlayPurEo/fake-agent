@@ -13,4 +13,10 @@ public interface LlmService {
 
     /** 指定场景配置进行流式对话，供后续不同业务场景调用。 */
     Flux<LlmChunk> streamChat(String prompt, String profileName);
+
+    /** 将拼接好的提示词放入 system message，user message 传空字符串。 */
+    Flux<LlmChunk> streamChatWithSystem(String systemPrompt);
+
+    /** 指定场景配置，将拼接好的提示词放入 system message。 */
+    Flux<LlmChunk> streamChatWithSystem(String systemPrompt, String profileName);
 }
