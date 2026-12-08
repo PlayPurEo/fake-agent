@@ -38,9 +38,7 @@ bin/
 ### Logs ###
 *.log
 
-### 本地私有配置 / 密钥（不要提交） ###
-src/main/resources/application-local.yml
-src/test/resources/application-local.yml
+### 环境变量文件 ###
 .env
 .env.*
 !.env.example
