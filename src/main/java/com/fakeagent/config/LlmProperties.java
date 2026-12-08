@@ -1,5 +1,9 @@
 package com.fakeagent.config;
 
+import lombok.AllArgsConstructor;
+import lombok.Builder;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.util.LinkedHashMap;
@@ -11,13 +15,19 @@ import java.util.Map;
  * <p>每个场景一组配置（url / apiKey / modelName），通过
  * {@code llm.profiles.<场景名>} 配置；{@code llm.default-profile} 指定默认场景。
  */
+@Data
+@Builder
+@AllArgsConstructor
+@NoArgsConstructor
 @ConfigurationProperties(prefix = "llm")
 public class LlmProperties {
 
     /** 默认场景名，对应 profiles 中的 key */
-    private String defaultProfile = "default";
+    @Builder.Default
+    private String defaultProfile = "case-review";
 
-    /** 场景名 -> 该场景的连接参数 */
+    /** 场景名 -> 该场景的连接参数；Binder 通过 getter 拿到这个 Map 并往里填值 */
+    @Builder.Default
     private final Map<String, Profile> profiles = new LinkedHashMap<>();
 
     public Profile requireProfile(String name) {
@@ -35,21 +45,13 @@ public class LlmProperties {
         return profile;
     }
 
-    public String getDefaultProfile() {
-        return defaultProfile;
-    }
-
-    public void setDefaultProfile(String defaultProfile) {
-        this.defaultProfile = defaultProfile;
-    }
-
-    public Map<String, Profile> getProfiles() {
-        return profiles;
-    }
-
+    @Data
+    @Builder
+    @AllArgsConstructor
+    @NoArgsConstructor
     public static class Profile {
 
-        /** OpenAI 兼容服务的根地址，例如 http://127.0.0.1:53803/v1 */
+        /** OpenAI 兼容服务的根地址，例如 http://127.0.0.1:18500/v1 */
         private String baseUrl;
 
         /** API Key，本地模型可填任意占位值 */
@@ -57,29 +59,5 @@ public class LlmProperties {
 
         /** 请求体中 model 字段的值 */
         private String modelName;
-
-        public String getBaseUrl() {
-            return baseUrl;
-        }
-
-        public void setBaseUrl(String baseUrl) {
-            this.baseUrl = baseUrl;
-        }
-
-        public String getApiKey() {
-            return apiKey;
-        }
-
-        public void setApiKey(String apiKey) {
-            this.apiKey = apiKey;
-        }
-
-        public String getModelName() {
-            return modelName;
-        }
-
-        public void setModelName(String modelName) {
-            this.modelName = modelName;
-        }
     }
 }

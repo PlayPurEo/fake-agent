@@ -4,6 +4,7 @@ import com.fakeagent.config.LlmProperties;
 import com.fakeagent.model.llm.LlmChunk;
 import com.fakeagent.model.llm.OpenAiChatRequest;
 import com.fakeagent.service.LlmService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -11,9 +12,10 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.List;
 
@@ -33,17 +35,14 @@ public class OpenAiCompatibleLlmService implements LlmService {
             new ParameterizedTypeReference<>() {
             };
 
-    private final WebClient.Builder webClientBuilder;
-    private final LlmProperties properties;
-    private final ObjectMapper objectMapper;
+    @Autowired
+    private WebClient.Builder webClientBuilder;
 
-    public OpenAiCompatibleLlmService(WebClient.Builder webClientBuilder,
-                                      LlmProperties properties,
-                                      ObjectMapper objectMapper) {
-        this.webClientBuilder = webClientBuilder;
-        this.properties = properties;
-        this.objectMapper = objectMapper;
-    }
+    @Autowired
+    private LlmProperties properties;
+
+    @Autowired
+    private ObjectMapper objectMapper;
 
     @Override
     public Flux<LlmChunk> streamChat(String prompt) {
@@ -55,10 +54,12 @@ public class OpenAiCompatibleLlmService implements LlmService {
         LlmProperties.Profile profile = properties.requireProfile(profileName);
         String uri = trimTrailingSlash(profile.getBaseUrl()) + "/chat/completions";
 
-        OpenAiChatRequest request = new OpenAiChatRequest(
-                profile.getModelName(),
-                List.of(new OpenAiChatRequest.Message("user", prompt)),
-                true);
+        OpenAiChatRequest request = OpenAiChatRequest.builder()
+                .model(profile.getModelName())
+                .messages(List.of(
+                        OpenAiChatRequest.Message.builder().role("user").content(prompt).build()))
+                .stream(true)
+                .build();
 
         return webClientBuilder.build()
                 .post()
@@ -82,15 +83,15 @@ public class OpenAiCompatibleLlmService implements LlmService {
 
             JsonNode content = delta.path("content");
             if (!content.isMissingNode() && !content.isNull() && !content.asText().isEmpty()) {
-                return Flux.just(new LlmChunk("message", content.asText()));
+                return Flux.just(LlmChunk.builder().type("message").text(content.asText()).build());
             }
 
             JsonNode reasoning = delta.path("reasoning_content");
             if (!reasoning.isMissingNode() && !reasoning.isNull() && !reasoning.asText().isEmpty()) {
-                return Flux.just(new LlmChunk("reasoning", reasoning.asText()));
+                return Flux.just(LlmChunk.builder().type("reasoning").text(reasoning.asText()).build());
             }
             return Flux.empty();
-        } catch (JacksonException e) {
+        } catch (JsonProcessingException e) {
             return Flux.error(new IllegalStateException("Invalid LLM SSE payload: " + data, e));
         }
     }

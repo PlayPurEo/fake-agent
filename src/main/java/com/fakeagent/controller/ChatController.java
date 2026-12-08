@@ -2,6 +2,7 @@ package com.fakeagent.controller;
 
 import com.fakeagent.model.dto.ChatRequest;
 import com.fakeagent.service.LlmService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -17,11 +18,8 @@ import reactor.core.publisher.Mono;
 @RequestMapping("/api/chat")
 public class ChatController {
 
-    private final LlmService llmService;
-
-    public ChatController(LlmService llmService) {
-        this.llmService = llmService;
-    }
+    @Autowired
+    private LlmService llmService;
 
     /**
      * 流式对话接口：curl -N -X POST http://localhost:8080/api/chat/stream \
@@ -31,11 +29,11 @@ public class ChatController {
             consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> stream(@RequestBody ChatRequest request) {
-        if (request == null || request.prompt() == null || request.prompt().isBlank()) {
+        if (request == null || request.getPrompt() == null || request.getPrompt().isBlank()) {
             return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "prompt must not be blank"));
         }
-        return llmService.streamChat(request.prompt())
-                .map(chunk -> ServerSentEvent.<String>builder(chunk.text()).event(chunk.type()).build())
-                .concatWith(Mono.just(ServerSentEvent.<String>builder("[DONE]").event("done").build()));
+        return llmService.streamChat(request.getPrompt())
+                .map(chunk -> ServerSentEvent.builder(chunk.getText()).event(chunk.getType()).build())
+                .concatWith(Mono.just(ServerSentEvent.builder("[DONE]").event("done").build()));
     }
 }
