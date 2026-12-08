@@ -1,0 +1,26 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: fake-agent
+
+llm:
+  # 默认使用的场景配置名；新增场景只需在 profiles 下加一组
+  default-profile: strata-local
+
+  # 每个场景独立配置 url / apiKey / modelName
+  profiles:
+    strata-local:
+      # Strata OpenAI 兼容服务的 base url，以 /v1 结尾即可，不要拼 /chat/completions
+      # 当前值取自 ~/.strata/data/native-instances/app-1.json
+      base-url: http://127.0.0.1:18500/v1
+      # 实际 Key 放在 application-local.yml（已 gitignore），或用环境变量 STRATA_API_KEY 覆盖
+      api-key: ${STRATA_API_KEY:sk-local}
+      model-name: qwen4-35b-a3b-ud-q4_k_xl
+
+    # 示例：后续接入其它模型时新增一组，调用方通过 LlmService.streamChat(prompt, profileName) 指定
+    # openai:
+    #   base-url: https://api.openai.com/v1
+    #   api-key: ${OPENAI_API_KEY}
+    #   model-name: gpt-4o-mini
