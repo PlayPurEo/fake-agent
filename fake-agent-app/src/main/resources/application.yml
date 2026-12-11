@@ -9,6 +9,12 @@ llm:
   # 默认使用的场景配置名；新增场景只需在 profiles 下加一组
   default-profile: case-review
 
+  # SSE 流式调用的三层超时（所有场景共用）
+  timeouts:
+    connect: 10s   # 建立 TCP 连接的最长时间
+    response: 60s  # 从发请求到收到第一个 SSE 事件（含等首 token；reasoning 模型需留余量）
+    idle: 120s     # 响应流两次事件之间的最大间隔，超过则判定上游卡死并终止流
+
   # 每个场景独立配置 url / apiKey / modelName
   profiles:
     case-review:

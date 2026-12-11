@@ -12,12 +12,15 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.TimeoutException;
 
 /**
  * 通过 OpenAI Chat Completions 协议调用大模型（Strata 的 /v1 端点即走此协议）。
@@ -71,6 +74,8 @@ public class OpenAiCompatibleLlmService implements LlmService {
 
     private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName) {
         LlmProperties.Profile profile = properties.requireProfile(profileName);
+        LlmProperties.Timeouts timeouts = properties.getTimeouts();
+        Duration idle = timeouts.getIdle();
         String uri = trimTrailingSlash(profile.getBaseUrl()) + "/chat/completions";
 
         OpenAiChatRequest request = OpenAiChatRequest.builder()
@@ -88,6 +93,12 @@ public class OpenAiCompatibleLlmService implements LlmService {
                 .bodyValue(request)
                 .retrieve()
                 .bodyToFlux(SSE_TYPE)
+                // 首字节与逐帧空闲超时：第一个事件用 response，其后每个事件用 idle 重新计时
+                .timeout(Mono.delay(timeouts.getResponse()), ignored -> Mono.delay(idle))
+                .onErrorMap(TimeoutException.class, e -> new IllegalStateException(
+                        "Upstream LLM stream timed out (no first event within "
+                                + timeouts.getResponse() + " or idle gap over "
+                                + idle + ")", e))
                 .concatMap(this::extractChunk);
     }
 
