@@ -75,3 +75,23 @@ public interface CaseTaskService {
 - `fake-agent-app`：启动类、`application.yml`、`skills` 资源，打包成可执行 jar
 
 新增代码按上述职责放入对应模块，不要重新堆回父模块。
+
+## 6. 编码风格偏好：Stream 与 lambda
+
+这是一条**建议性偏好**，不是强制规则：在集合遍历、过滤、映射、分组等场景，优先使用 Java 8 引入的 Stream API 和 lambda 表达式，写法更简洁、意图更清晰。
+
+例如遍历并转换集合时，倾向：
+
+```java
+List<String> names = users.stream()
+        .map(User::getName)
+        .collect(Collectors.toList());
+```
+
+而非手写 `for` 循环累加。
+
+注意：
+
+- Stream / lambda 是 Java 8 特性，与第 2 条「仅使用 JDK 11 及之前语法」不冲突，可放心使用。
+- 保持适度：复杂逻辑或可读性反而下降时，用普通循环更清楚，不必强求。
+- 已有代码不必为此专门重构，新增或修改时自然采用即可。

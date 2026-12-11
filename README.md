@@ -112,6 +112,122 @@ sequenceDiagram
 
 ---
 
+## 流式输出原理
+
+上一节描述了「数据怎么流」，本节解释「为什么这样实现」。核心是三个响应式概念：**WebFlux / WebClient 的分工、`Flux` 操作符链、背压**。
+
+### WebFlux 与 WebClient：同一技术栈的两端
+
+| 角色 | 是什么 | 在本项目中的位置 |
+| --- | --- | --- |
+| WebFlux | 响应式 Web 框架（`spring-webflux` 模块），含服务端与客户端两部分 | 服务端 `@RestController` 把 `Flux<LlmChunk>` 写成 SSE 响应 |
+| WebClient | WebFlux 内置的**非阻塞 HTTP 客户端**，替代 `RestTemplate` | `OpenAiCompatibleLlmService` 用它调用大模型 `/v1/chat/completions` |
+
+二者共用底层 **Project Reactor（`Mono` / `Flux`）+ Netty 事件循环**，所以背压信号能从前端一路传到 WebClient，再传到大模型——这条链是「端到端」的。
+
+### `Flux`：一条会陆续到达数据的管道
+
+- `Flux<T>` 代表 **0..N 个元素的异步序列**（`Mono<T>` 是 0..1 个）；三种信号：`onNext` × N 个元素，最后以 `onComplete`（正常结束）或 `onError`（异常结束）收尾。
+- **惰性**：你写的 `webClientBuilder...bodyToFlux(...).concatMap(...)` 只是「装配一条管道」，此时没有数据流动，也没有向大模型发请求。真正发请求是在 Controller `return` 之后、**WebFlux 框架替你调用 `subscribe()`** 的那一刻。
+- **背压**：`Flux` 遵守 Reactive Streams 协议，下游通过 `request(n)` 告诉上游「我只要 n 个」，上游就只发 n 个。
+
+### 上游调用链逐行拆解
+
+```java
+return webClientBuilder.build()
+    .post()
+    .uri(uri)
+    .header(HttpHeaders.AUTHORIZATION, "Bearer " + profile.getApiKey())
+    .contentType(MediaType.APPLICATION_JSON)
+    .accept(MediaType.TEXT_EVENT_STREAM)
+    .bodyValue(request)
+    .retrieve()
+    .bodyToFlux(SSE_TYPE)           // → Flux<ServerSentEvent<String>>
+    .concatMap(this::extractChunk); // → Flux<LlmChunk>
+```
+
+- `.retrieve()` 发起请求，并把非 2xx 响应转成错误信号。
+- `.bodyToFlux(SSE_TYPE)`：把上游 SSE 字节流按事件拆开，每个 `data: {...}` 成为 `Flux` 中的一个 `ServerSentEvent<String>` 元素。
+- `.concatMap(this::extractChunk)`：**映射 + 展平**。`extractChunk` 返回的是 `Flux<LlmChunk>`（不是单个 `LlmChunk`），如果换成 `.map(...)`，结果会变成 `Flux<Flux<LlmChunk>>`——流里套流，前端拿到的是「流对象」而不是文本。`concatMap` 把每个事件映射成一个小流，再把这些小流**按顺序首尾相接**，摊平成一条 `Flux<LlmChunk>`。
+
+`extractChunk`（`OpenAiCompatibleLlmService.java:94`）按内容返回三种小流：
+
+| 返回 | 场景 | 对下游的影响 |
+| --- | --- | --- |
+| `Flux.just(chunk)` | `delta.content`（`message`）或 `reasoning_content`（`reasoning`）非空 | 产出 1 个 `LlmChunk` |
+| `Flux.empty()` | `[DONE]`、心跳、空 delta | 不产出元素，继续处理下一个事件 |
+| `Flux.error(...)` | JSON 解析失败 | 整条流报错终止 |
+
+**内部小流的 `onComplete` 会被 `concatMap` 消费掉**——它的含义只是「这个事件处理完了」，不会传给下游。所以一个 `Flux.empty()` 不会让外层流结束，更不会提前触发下面的 `done`。
+
+为什么不用 `flatMap`？`concatMap` 等上一个内部流走完才订阅下一个，**严格保序**；`flatMap` 并发订阅、谁先完成谁先发，可能把 token 顺序打乱。当前 `extractChunk` 返回的都是立即完成的小流，串行几乎没有性能损失。
+
+### `done` 事件何时拼接
+
+```java
+llmService.streamChat(request.getPrompt())
+    .map(chunk -> ServerSentEvent.builder(chunk.getText()).event(chunk.getType()).build())
+    .concatWith(Mono.just(ServerSentEvent.builder("[DONE]").event("done").build()));
+```
+
+`concatWith` 作用在**流级**：先完整播完左边那条流，再播右边的 `Mono.just(done)`。`Mono.just(done)` 是冷发布者，不订阅就不发出元素；`concatWith` 在左边**正常 `onComplete`** 时才订阅它。
+
+| 左边流的情况 | 是否拼 `done` |
+| --- | --- |
+| 发了 N 个 chunk 后正常完成 | 会，接在最后一个 chunk 之后 |
+| 空 `Flux.empty()`（也属正常完成） | 会，`done` 几乎立刻出现 |
+| 中途 `onError` 或被取消 | **不会** |
+
+完成信号是这样一层层传上来的：
+
+```
+大模型关闭 SSE 连接
+    → WebClient / Netty 读到 HTTP 响应体尽头（EOF）
+    → bodyToFlux 解码器发出 onComplete
+    → concatMap 转发 onComplete（外层结束 + 内部小流都处理完）
+    → concatWith 订阅 Mono.just(done)，写出 event: done
+```
+
+注意区分两个「结束」：上游的 `data: [DONE]` 是**数据标记**，`extractChunk` 把它转成 `Flux.empty()` 直接丢弃；前端收到的 `event: done` 是 **Controller 自己追加的结束标记**。让 `Flux` 真正结束的是 HTTP 连接关闭，不是 `[DONE]` 这行文本。
+
+### 超时控制：防止流无限挂起
+
+SSE 是长连接，如果上游发完数据却不关连接、或中途卡死，流就永远不会结束，前端会一直转圈。项目在三个层面设了超时，配置集中在 `llm.timeouts`（`LlmProperties.Timeouts`）：
+
+| 层 | 配置项 | 默认值 | 作用位置 | 防的是什么 |
+| --- | --- | --- | --- | --- |
+| TCP 建连 | `connect` | 10s | `WebClientConfig` 里 HttpClient 的 `CONNECT_TIMEOUT_MILLIS` | 连不上上游、一直卡在握手 |
+| 等首字节 | `response` | 60s | `timeout(Mono.delay(response), ...)` 的首个计时器 | 上游迟迟不吐第一个 token（reasoning 模型首 token 慢，故留足余量） |
+| 流空闲 | `idle` | 120s | `timeout(..., ignored -> Mono.delay(idle))` 的逐项计时器 | 流中途断流、两次事件间隔过长 |
+
+关键实现点：
+
+- **没有用 `HttpClient.responseTimeout()`**。在 reactor-netty 1.0.x（Boot 2.7 所用版本）里，它的语义是「两次网络读之间的最大间隔」（read-idle），对整个响应周期生效；拿它当「等响应头超时」配置会在模型长时间思考时误杀长流。所以改用 Reactor 的 **`timeout(Publisher<U> first, Function<T, Publisher<V>> next)`** 重载，用 `Mono.delay(duration)` 当计时器：首个事件用 `response` 计时，其后每个事件用 `idle` 重新计时，语义正好对应「等首 token」和「流空闲」两层。注意 Reactor 3.4（Boot 2.7 所用版本）**没有** `timeout(Duration, Function<T, Duration>)` 这个重载，别写成那个签名。
+- **超时会转成可读错误**：`.onErrorMap(TimeoutException.class, ...)` 把超时包装成带说明的 `IllegalStateException`，WebFlux 返回 500，前端 `chat.js` 的 `response.ok` 检查会捕获并显示错误，不会静默挂起。
+- **配置可覆盖**：三个值都是 `Duration`，支持 `10s` / `2m` 等写法，无需改代码；换慢速模型时把 `response` / `idle` 调大即可。
+
+### 背压：下游的速度决定上游的速度
+
+背压解决的是「生产快、消费慢」时数据堆积在内存的问题：**下游说「我现在能吃多少」，上游就只生产多少，绝不硬塞**。截图里那种 `out.write()` + `flush()` 的手动推模式没有背压，缓冲区满了只能阻塞线程；本项目整条链是拉模型。
+
+跨三层看，真正叫 `request(n)` 的信号只在第三层出现：
+
+| 层次 | 机制 | 有 `n` 吗 |
+| --- | --- | --- |
+| 前端 JS（`api/chat.js:22,45`） | `reader.read()` 主动拉取；不调用就不从网络缓冲区取数 | 没有 |
+| TCP / HTTP | 滑动窗口：浏览器不取数据 → 窗口缩小 → 服务端发送变慢 | 没有（隐式） |
+| 服务端 WebFlux | Netty 写入器按 socket 可写量生成 `request(n)`，沿 Flux 链反向传到 WebClient → 大模型 | **有** |
+
+所以前端代码里没有任何 `request(n)`；**`n` 是服务端框架生成的**，前端的 `read()` 节奏只是整条链的最终驱动力。想亲眼看到它，可在链上临时加：
+
+```java
+.doOnRequest(n -> log.info("下游请求了 {} 个元素", n))
+```
+
+一句话总结：**`Flux` 是管道，`concatMap` 把每个 SSE 事件摊平成 chunk，`concatWith` 在正常结束时补一个 `done`，背压让大模型按前端的消费速度供数据。**
+
+---
+
 ## 目录结构
 
 ```
@@ -188,6 +304,10 @@ server:
 
 llm:
   default-profile: case-review       # 普通对话默认使用的场景名
+  timeouts:                          # SSE 流式调用超时
+    connect: 10s                     # TCP 建连
+    response: 60s                    # 等第一个 SSE 事件（含首 token）
+    idle: 120s                       # 流中两次事件的最大间隔
   profiles:
     case-review:
       base-url: http://127.0.0.1:47831/v1   # 以 /v1 结尾，不要拼 /chat/completions
@@ -198,6 +318,9 @@ llm:
 | 字段 | 说明 |
 | --- | --- |
 | `llm.default-profile` | 未显式指定 profile 时使用的配置名 |
+| `llm.timeouts.connect` | TCP 建连超时，`Duration` 类型（如 `10s`、`2m`） |
+| `llm.timeouts.response` | 等第一个 SSE 事件的超时，含首 token 等待 |
+| `llm.timeouts.idle` | 流中两次事件的最大间隔，超过即终止 |
 | `llm.profiles.<场景名>.base-url` | OpenAI 兼容服务根地址，代码会自动补 `/chat/completions` |
 | `llm.profiles.<场景名>.api-key` | 以 `Bearer <key>` 放入请求头 |
 | `llm.profiles.<场景名>.model-name` | 请求体 `model` 字段 |
