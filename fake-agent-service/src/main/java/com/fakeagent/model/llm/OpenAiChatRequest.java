@@ -33,7 +33,25 @@ public class OpenAiChatRequest implements Serializable {
 
         private String role;
 
-        /** 纯文本时为 String；多模态时为 List&lt;ContentPart&gt; */
+        /**
+         * 消息内容，Jackson 按实际类型序列化成 OpenAI 协议的两种形态：
+         *
+         * <p>纯文本（无图）时是 String：
+         * <pre>{@code
+         * "content": "这张图片是什么颜色？"
+         * }</pre>
+         *
+         * <p>带图片时是 {@code List<ContentPart>}，依次是 text 与 image_url 两个 part：
+         * <pre>{@code
+         * "content": [
+         *   { "type": "text", "text": "这张图片是什么颜色？" },
+         *   { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } }
+         * ]
+         * }</pre>
+         *
+         * <p>由 {@code buildMessages(String, ImageData)} 构造；历史轮次的图片不回传模型，
+         * 只以 "[图片] " 作为文本占位。
+         */
         private Object content;
     }
 }
