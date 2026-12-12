@@ -1,6 +1,7 @@
 package com.fakeagent.service.impl;
 
 import com.fakeagent.config.LlmProperties;
+import com.fakeagent.model.dto.ChatRequest;
 import com.fakeagent.model.llm.ContentPart;
 import com.fakeagent.model.llm.ImageData;
 import com.fakeagent.model.llm.ImageUrl;
@@ -53,6 +54,12 @@ public class OpenAiCompatibleLlmService implements LlmService {
     @Override
     public Flux<LlmChunk> streamChat(String prompt) {
         return streamChat(prompt, properties.getDefaultProfile());
+    }
+
+    @Override
+    public Flux<LlmChunk> streamChat(ChatRequest request) {
+        List<OpenAiChatRequest.Message> messages = buildMessages(request.getPrompt(), request.getImage());
+        return stream(messages, properties.getDefaultProfile());
     }
 
     @Override

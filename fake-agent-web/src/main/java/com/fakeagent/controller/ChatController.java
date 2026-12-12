@@ -1,6 +1,7 @@
 package com.fakeagent.controller;
 
 import com.fakeagent.model.dto.ChatRequest;
+import com.fakeagent.model.llm.ImageData;
 import com.fakeagent.service.LlmService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -13,6 +14,8 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api/chat")
@@ -32,8 +35,17 @@ public class ChatController {
         if (request == null || request.getPrompt() == null || request.getPrompt().isBlank()) {
             return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "prompt must not be blank"));
         }
-        return llmService.streamChat(request.getPrompt())
+        ImageData image = request.getImage();
+        if (image != null && image.getData() != null && !image.getData().isBlank()
+                && !ALLOWED_MEDIA_TYPES.contains(image.getMediaType())) {
+            return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "unsupported image media type"));
+        }
+        return llmService.streamChat(request)
                 .map(chunk -> ServerSentEvent.builder(chunk.getText()).event(chunk.getType()).build())
                 .concatWith(Mono.just(ServerSentEvent.builder("[DONE]").event("done").build()));
     }
+
+    /** 允许的图片媒体类型白名单。 */
+    static final Set<String> ALLOWED_MEDIA_TYPES = Set.of(
+            "image/jpeg", "image/png", "image/webp", "image/gif");
 }
