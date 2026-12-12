@@ -2,6 +2,7 @@ package com.fakeagent.service.impl;
 
 import com.fakeagent.config.LlmProperties;
 import com.fakeagent.model.dto.ChatRequest;
+import com.fakeagent.model.dto.SingleChatRequest;
 import com.fakeagent.model.llm.ContentPart;
 import com.fakeagent.model.llm.ImageData;
 import com.fakeagent.model.llm.ImageUrl;
@@ -56,15 +57,10 @@ public class OpenAiCompatibleLlmService implements LlmService {
     private ChatSessionServiceImpl sessions;
 
     @Override
-    public Flux<LlmChunk> streamChat(String prompt) {
-        return streamChat(prompt, properties.getDefaultProfile());
-    }
-
-    @Override
     public Flux<LlmChunk> streamChat(ChatRequest request) {
         List<OpenAiChatRequest.Message> current = buildMessages(
                 request.getPrompt() == null ? "" : request.getPrompt(), request.getImage());
-        String profile = properties.getDefaultProfile();
+        String profile = resolveProfile(request.getProfileName());
         if (request.getSessionId() == null) {
             return stream(current, profile);
         }
@@ -75,23 +71,22 @@ public class OpenAiCompatibleLlmService implements LlmService {
     }
 
     @Override
-    public Flux<LlmChunk> streamChat(String prompt, String profileName) {
-        List<OpenAiChatRequest.Message> messages = List.of(
-                OpenAiChatRequest.Message.builder().role("user").content(prompt).build());
-        return stream(messages, profileName);
+    public Flux<LlmChunk> streamSingleChat(SingleChatRequest request) {
+        return stream(buildSingleMessages(request.getSystemPrompt()),
+                resolveProfile(request.getProfileName()));
     }
 
-    @Override
-    public Flux<LlmChunk> streamChatWithSystem(String systemPrompt) {
-        return streamChatWithSystem(systemPrompt, properties.getDefaultProfile());
-    }
-
-    @Override
-    public Flux<LlmChunk> streamChatWithSystem(String systemPrompt, String profileName) {
-        List<OpenAiChatRequest.Message> messages = List.of(
+    /** 纯单轮场景的消息结构：提示词放 system，user 传空字符串。package-private 便于单测。 */
+    List<OpenAiChatRequest.Message> buildSingleMessages(String systemPrompt) {
+        return List.of(
                 OpenAiChatRequest.Message.builder().role("system").content(systemPrompt).build(),
                 OpenAiChatRequest.Message.builder().role("user").content("").build());
-        return stream(messages, profileName);
+    }
+
+    /** profileName 为空时回退到默认场景。package-private 便于单测。 */
+    String resolveProfile(String requested) {
+        return requested == null || requested.isBlank()
+                ? properties.getDefaultProfile() : requested;
     }
 
     /**

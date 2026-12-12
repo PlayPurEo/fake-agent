@@ -13,7 +13,7 @@ import java.util.UUID;
 /**
  * 对外暴露的对话入参。
  *
- * sessionId 可选，缺省时使用单轮对话。
+ * sessionId 可选，缺省时不读写会话历史（单轮）；profileName 为空时使用默认场景。
  */
 @Data
 @Builder
@@ -28,4 +28,7 @@ public class ChatRequest implements Serializable {
 
     /** 可选：附带的一张图片 */
     private ImageData image;
+
+    /** 可选场景配置名，为空时使用 llm.default-profile */
+    private String profileName;
 }

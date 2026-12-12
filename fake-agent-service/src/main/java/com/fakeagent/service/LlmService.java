@@ -1,6 +1,7 @@
 package com.fakeagent.service;
 
 import com.fakeagent.model.dto.ChatRequest;
+import com.fakeagent.model.dto.SingleChatRequest;
 import com.fakeagent.model.llm.LlmChunk;
 import reactor.core.publisher.Flux;
 
@@ -9,18 +10,15 @@ import reactor.core.publisher.Flux;
  */
 public interface LlmService {
 
-    /** 使用 application.yml 中 llm.default-profile 指定的配置进行流式对话。 */
-    Flux<LlmChunk> streamChat(String prompt);
-
-    /** 按对话请求流式输出，支持可选图片；无图时等价于纯文本对话。 */
+    /**
+     * 多轮流式对话：按 sessionId 载入历史上下文并追加本轮输入，支持可选图片。
+     * profileName 为空时使用 application.yml 中的 llm.default-profile。
+     */
     Flux<LlmChunk> streamChat(ChatRequest request);
 
-    /** 指定场景配置进行流式对话，供后续不同业务场景调用。 */
-    Flux<LlmChunk> streamChat(String prompt, String profileName);
-
-    /** 将拼接好的提示词放入 system message，user message 传空字符串。 */
-    Flux<LlmChunk> streamChatWithSystem(String systemPrompt);
-
-    /** 指定场景配置，将拼接好的提示词放入 system message。 */
-    Flux<LlmChunk> streamChatWithSystem(String systemPrompt, String profileName);
+    /**
+     * 纯单轮调用：把提示词放入 system message、user message 传空字符串，不读写会话历史。
+     * 供用例评审 / 补充用例等场景使用；profileName 为空时使用默认场景。
+     */
+    Flux<LlmChunk> streamSingleChat(SingleChatRequest request);
 }

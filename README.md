@@ -82,7 +82,7 @@ flowchart TD
 
 | 模块 | 职责 | 关键类 |
 | --- | --- | --- |
-| `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`CaseTaskService`、`SkillPromptService`、`ChatRequest`、`CaseTaskRequest`、`LlmChunk`、`OpenAiChatRequest`、`LlmScenario` |
+| `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`CaseTaskService`、`SkillPromptService`、`ChatRequest`、`SingleChatRequest`、`CaseTaskRequest`、`LlmChunk`、`OpenAiChatRequest`、`LlmScenario` |
 | `fake-agent-dao` | 本地会话文件与摘要索引 | `FileSessionRepository` |
 | `fake-agent-service-impl` | 服务实现、配置绑定、WebClient 声明 | `OpenAiCompatibleLlmService`、`CaseTaskServiceImpl`、`SkillPromptServiceImpl`、`LlmProperties`、`WebClientConfig` |
 | `fake-agent-web` | Controller，只做入参校验与 `LlmChunk` → SSE 转换 | `ChatController`、`CaseReviewController`、`CaseSupplementController` |
@@ -107,7 +107,7 @@ sequenceDiagram
     T->>S: loadXxxPrompt(request)
     S->>S: 读模板 + String.format 填充 %s
     S-->>T: systemPrompt
-    T->>L: streamChatWithSystem(systemPrompt, "case-review")
+    T->>L: streamSingleChat(SingleChatRequest)
     L->>M: POST /v1/chat/completions (stream=true)
     M-->>L: SSE delta (content / reasoning_content)
     L-->>T: Flux<LlmChunk> (message / reasoning)
@@ -117,8 +117,9 @@ sequenceDiagram
 
 关键设计：
 
-- **业务提示词放 `system` 角色，`user` 传空字符串**，避免把用户输入与规则混在一起；`LlmService.streamChatWithSystem` 负责这个消息结构。
-- **场景配置显式传入**：两个业务方法都使用 `LlmScenario.CASE_REVIEW.getProfileName()`，不依赖 `llm.default-profile`；默认 profile 只给普通对话兜底。
+- **业务提示词放 `system` 角色，`user` 传空字符串**，避免把用户输入与规则混在一起；`LlmService.streamSingleChat` 负责这个消息结构。
+- **`LlmService` 只有两个入口**：`streamChat(ChatRequest)` 用于多轮对话（按 `sessionId` 载入历史、支持图片），`streamSingleChat(SingleChatRequest)` 用于纯单轮（不读写会话历史，供用例评审 / 补充用例使用）。两者的 `profileName` 都是可选字段，为空时回退到 `llm.default-profile`。
+- **场景配置显式传入**：评审与补充两个业务方法都用 `SingleChatRequest` 带上 `LlmScenario.CASE_REVIEW.getProfileName()`，不依赖 `llm.default-profile`；默认 profile 只给普通对话兜底。
 - **Controller 无业务逻辑**：只校验 `caseContent` / `reviewResult` / `prompt` 非空，把 `Flux<LlmChunk>` 映射成 `ServerSentEvent<String>`，并在末尾追加一条 `event: done`、`data: [DONE]`。
 - **skill 只是模板**：`SkillPromptServiceImpl` 从 classpath 读 `.md`，用 `String.format` 填 `%s`，`null` 一律转空字符串。评审模板有 2 个占位符（用例内容、需求），补充模板有 1 个（评审结论）。
 
@@ -177,7 +178,7 @@ return webClientBuilder.build()
 ### `done` 事件何时拼接
 
 ```java
-llmService.streamChat(request.getPrompt())
+llmService.streamChat(request)
     .map(chunk -> ServerSentEvent.builder(chunk.getText()).event(chunk.getType()).build())
     .concatWith(Mono.just(ServerSentEvent.builder("[DONE]").event("done").build()));
 ```
@@ -342,7 +343,7 @@ llm:
 | `llm.profiles.<场景名>.api-key` | 以 `Bearer <key>` 放入请求头 |
 | `llm.profiles.<场景名>.model-name` | 请求体 `model` 字段 |
 
-新增模型只需在 `profiles` 下加一组，并在 `LlmScenario` 枚举里增加对应值；调用方通过 `streamChat(prompt, profileName)` 指定。`LlmProperties.requireProfile(name)` 会在配置缺失、缺 `base-url` 或 `model-name` 时直接报错，避免运行时才失败。
+新增模型只需在 `profiles` 下加一组，并在 `LlmScenario` 枚举里增加对应值；调用方在 `ChatRequest.profileName` 或 `SingleChatRequest.profileName` 里指定场景名，留空则用 `llm.default-profile`。`LlmProperties.requireProfile(name)` 会在配置缺失、缺 `base-url` 或 `model-name` 时直接报错，避免运行时才失败。
 
 不想改文件时可用启动参数覆盖，例如：
 
@@ -362,11 +363,13 @@ java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
 
 | 接口 | 请求体 | 必填字段 |
 | --- | --- | --- |
-| `/api/chat/stream` | `{"prompt":"...","image":{"data":"<base64>","mediaType":"image/png"}}` | `prompt`（`image` 可选） |
+| `/api/chat/stream` | `{"prompt":"...","image":{"data":"<base64>","mediaType":"image/png"}}` | `prompt` 或 `image` 至少一个 |
 | `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent`（需求可选） |
 | `/api/case-supplement/stream` | `{"reviewResult":"..."}` | `reviewResult` |
 
 `CaseTaskRequest` 是评审与补充共用的 DTO：评审用前两个字段，补充用 `reviewResult`。必填字段为空时返回 `400 Bad Request`。
+
+`/api/chat/stream` 还有两个可选字段：`sessionId`（UUID，带上即启用多轮会话，历史上下文由后端从本地会话文件读取拼接，前端不传历史）和 `profileName`（场景配置名，留空用 `llm.default-profile`）。
 
 **图片对话**：`/api/chat/stream` 的 `image` 可选，`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组发给模型；无图时仍走纯文本字符串，完全向后兼容。
 
