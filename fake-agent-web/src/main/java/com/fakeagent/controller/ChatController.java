@@ -32,12 +32,14 @@ public class ChatController {
             consumes = MediaType.APPLICATION_JSON_VALUE,
             produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<String>> stream(@RequestBody ChatRequest request) {
-        if (request == null || request.getPrompt() == null || request.getPrompt().isBlank()) {
-            return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "prompt must not be blank"));
+        ImageData image = request == null ? null : request.getImage();
+        boolean hasPrompt = request != null && request.getPrompt() != null && !request.getPrompt().isBlank();
+        boolean hasImage = image != null && image.getData() != null && !image.getData().isBlank();
+        if (!hasPrompt && !hasImage) {
+            return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "prompt or image must be provided"));
         }
-        ImageData image = request.getImage();
-        if (image != null && image.getData() != null && !image.getData().isBlank()
-                && !ALLOWED_MEDIA_TYPES.contains(image.getMediaType())) {
+        if (hasImage && !ALLOWED_MEDIA_TYPES.contains(image.getMediaType())) {
             return Flux.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "unsupported image media type"));
         }
         return llmService.streamChat(request)

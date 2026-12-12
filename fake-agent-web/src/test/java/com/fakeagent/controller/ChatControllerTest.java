@@ -62,4 +62,27 @@ class ChatControllerTest {
 
         verify(llmService).streamChat(request);
     }
+
+    @Test
+    void imageOnlyRequestPassesThrough() {
+        ChatRequest request = ChatRequest.builder()
+                .prompt("")
+                .image(ImageData.builder().data("AAA").mediaType("image/png").build())
+                .build();
+        when(llmService.streamChat(any(ChatRequest.class))).thenReturn(Flux.empty());
+
+        controller.stream(request).blockLast();
+
+        verify(llmService).streamChat(request);
+    }
+
+    @Test
+    void emptyPromptAndNoImageIsRejected() {
+        ChatRequest request = ChatRequest.builder().prompt("").build();
+
+        ResponseStatusException ex = assertThrows(ResponseStatusException.class,
+                () -> controller.stream(request).blockFirst());
+
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+    }
 }
