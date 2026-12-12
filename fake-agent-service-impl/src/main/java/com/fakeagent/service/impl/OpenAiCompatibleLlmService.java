@@ -1,6 +1,9 @@
 package com.fakeagent.service.impl;
 
 import com.fakeagent.config.LlmProperties;
+import com.fakeagent.model.llm.ContentPart;
+import com.fakeagent.model.llm.ImageData;
+import com.fakeagent.model.llm.ImageUrl;
 import com.fakeagent.model.llm.LlmChunk;
 import com.fakeagent.model.llm.OpenAiChatRequest;
 import com.fakeagent.service.LlmService;
@@ -70,6 +73,35 @@ public class OpenAiCompatibleLlmService implements LlmService {
                 OpenAiChatRequest.Message.builder().role("system").content(systemPrompt).build(),
                 OpenAiChatRequest.Message.builder().role("user").content("").build());
         return stream(messages, profileName);
+    }
+
+    /**
+     * 按 prompt 与可选图片构造单条 user message。
+     *
+     * <p>无图时 content 是 String，保持纯文本协议；有图时是 text + image_url 两个 part。
+     * package-private 便于单测覆盖多模态组装逻辑。
+     */
+    List<OpenAiChatRequest.Message> buildMessages(String prompt, ImageData image) {
+        Object content;
+        if (image == null) {
+            content = prompt;
+        } else {
+            ContentPart textPart = ContentPart.builder()
+                    .type("text")
+                    .text(prompt)
+                    .build();
+            ContentPart imagePart = ContentPart.builder()
+                    .type("image_url")
+                    .imageUrl(ImageUrl.builder()
+                            .url("data:" + image.getMediaType() + ";base64," + image.getData())
+                            .build())
+                    .build();
+            content = List.of(textPart, imagePart);
+        }
+        return List.of(OpenAiChatRequest.Message.builder()
+                .role("user")
+                .content(content)
+                .build());
     }
 
     private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName) {

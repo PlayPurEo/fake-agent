@@ -5,6 +5,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import com.fakeagent.model.llm.ImageData;
+
 import java.io.Serializable;
 
 /**
@@ -22,4 +24,7 @@ public class ChatRequest implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private String prompt;
+
+    /** 可选：附带的一张图片 */
+    private ImageData image;
 }
