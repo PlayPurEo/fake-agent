@@ -16,7 +16,7 @@
 
 | 能力 | 接口 | 说明 |
 | --- | --- | --- |
-| 普通流式对话 | `POST /api/chat/stream` | 传 `prompt`，直接转发模型回答 |
+| 普通流式对话 | `POST /api/chat/stream` | 传 `prompt`，可附一张图片（`image`），直接转发模型回答 |
 | 用例评审 | `POST /api/case-review/stream` | 传入用例数据 + 可选需求，按 8 大维度输出评审结论 |
 | 补充用例 | `POST /api/case-supplement/stream` | 传入评审结论，输出「总条数 + JSON 用例数组」 |
 
@@ -345,11 +345,13 @@ java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
 
 | 接口 | 请求体 | 必填字段 |
 | --- | --- | --- |
-| `/api/chat/stream` | `{"prompt":"..."}` | `prompt` |
+| `/api/chat/stream` | `{"prompt":"...","image":{"data":"<base64>","mediaType":"image/png"}}` | `prompt`（`image` 可选） |
 | `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent`（需求可选） |
 | `/api/case-supplement/stream` | `{"reviewResult":"..."}` | `reviewResult` |
 
 `CaseTaskRequest` 是评审与补充共用的 DTO：评审用前两个字段，补充用 `reviewResult`。必填字段为空时返回 `400 Bad Request`。
+
+**图片对话**：`/api/chat/stream` 的 `image` 可选，`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg` / `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组发给模型；无图时仍走纯文本字符串，完全向后兼容。
 
 ### SSE 事件
 
