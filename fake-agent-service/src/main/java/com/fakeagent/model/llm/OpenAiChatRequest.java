@@ -33,6 +33,7 @@ public class OpenAiChatRequest implements Serializable {
 
         private String role;
 
-        private String content;
+        /** 纯文本时为 String；多模态时为 List&lt;ContentPart&gt; */
+        private Object content;
     }
 }
