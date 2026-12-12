@@ -60,4 +60,18 @@ class OpenAiCompatibleLlmServiceBuildMessagesTest {
 
         assertEquals("data:image/jpeg;base64,BBB", parts.get(1).getImageUrl().getUrl());
     }
+
+    @Test
+    void jpgAliasIsNormalizedToJpegInDataUri() {
+        ImageData image = ImageData.builder()
+                .data("CCC")
+                .mediaType("image/jpg")
+                .build();
+
+        List<OpenAiChatRequest.Message> messages = service.buildMessages("x", image);
+        @SuppressWarnings("unchecked")
+        List<ContentPart> parts = (List<ContentPart>) messages.get(0).getContent();
+
+        assertEquals("data:image/jpeg;base64,CCC", parts.get(1).getImageUrl().getUrl());
+    }
 }

@@ -49,6 +49,7 @@ class ChatControllerTest {
     void acceptsListedMediaTypes() {
         assertTrue(ChatController.ALLOWED_MEDIA_TYPES.contains("image/png"));
         assertTrue(ChatController.ALLOWED_MEDIA_TYPES.contains("image/jpeg"));
+        assertTrue(ChatController.ALLOWED_MEDIA_TYPES.contains("image/jpg"));
         assertTrue(ChatController.ALLOWED_MEDIA_TYPES.contains("image/webp"));
         assertTrue(ChatController.ALLOWED_MEDIA_TYPES.contains("image/gif"));
     }

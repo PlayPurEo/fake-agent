@@ -351,7 +351,7 @@ java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
 
 `CaseTaskRequest` 是评审与补充共用的 DTO：评审用前两个字段，补充用 `reviewResult`。必填字段为空时返回 `400 Bad Request`。
 
-**图片对话**：`/api/chat/stream` 的 `image` 可选，`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg` / `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组发给模型；无图时仍走纯文本字符串，完全向后兼容。
+**图片对话**：`/api/chat/stream` 的 `image` 可选，`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组发给模型；无图时仍走纯文本字符串，完全向后兼容。
 
 ### SSE 事件
 

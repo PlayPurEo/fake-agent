@@ -49,5 +49,5 @@ public class ChatController {
 
     /** 允许的图片媒体类型白名单。 */
     static final Set<String> ALLOWED_MEDIA_TYPES = Set.of(
-            "image/jpeg", "image/png", "image/webp", "image/gif");
+            "image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif");
 }

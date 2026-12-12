@@ -100,7 +100,8 @@ public class OpenAiCompatibleLlmService implements LlmService {
             ContentPart imagePart = ContentPart.builder()
                     .type("image_url")
                     .imageUrl(ImageUrl.builder()
-                            .url("data:" + image.getMediaType() + ";base64," + image.getData())
+                            .url("data:" + normalizeMediaType(image.getMediaType())
+                                    + ";base64," + image.getData())
                             .build())
                     .build();
             content = List.of(textPart, imagePart);
@@ -109,6 +110,11 @@ public class OpenAiCompatibleLlmService implements LlmService {
                 .role("user")
                 .content(content)
                 .build());
+    }
+
+    /** image/jpg 是常见非标准写法，统一转成标准的 image/jpeg 再拼 data URI。 */
+    private String normalizeMediaType(String mediaType) {
+        return "image/jpg".equalsIgnoreCase(mediaType) ? "image/jpeg" : mediaType;
     }
 
     private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName) {
