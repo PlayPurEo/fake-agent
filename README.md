@@ -302,6 +302,10 @@ curl -N -X POST http://localhost:8080/api/case-review/stream \
 server:
   port: 8080
 
+spring:
+  codec:
+    max-in-memory-size: 8MB   # WebFlux 默认仅 256KB，图片转 base64 后会超出
+
 llm:
   default-profile: case-review       # 普通对话默认使用的场景名
   timeouts:                          # SSE 流式调用超时
@@ -317,6 +321,7 @@ llm:
 
 | 字段 | 说明 |
 | --- | --- |
+| `spring.codec.max-in-memory-size` | WebFlux 请求体缓冲上限，默认 256KB；图片对话需调大（如 `8MB`） |
 | `llm.default-profile` | 未显式指定 profile 时使用的配置名 |
 | `llm.timeouts.connect` | TCP 建连超时，`Duration` 类型（如 `10s`、`2m`） |
 | `llm.timeouts.response` | 等第一个 SSE 事件的超时，含首 token 等待 |
