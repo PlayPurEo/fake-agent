@@ -1,12 +1,14 @@
 # fake-agent
 
-`fake-agent` 是一个面向测试用例工作流的后端服务：把 **OpenAI 兼容的大模型接口**封装成流式 SSE 服务，并在其上提供「用例评审 → 补充用例」两个业务能力。
+`fake-agent` 是一个**调用大模型进行对话的流式服务**：把 OpenAI 兼容的 Chat Completions 接口封装成 SSE，供调用方逐 token 消费。
 
-它本身不实现模型推理，只做三件事：
+它本身不实现模型推理，核心是三件事：
 
-1. 统一转发 OpenAI Chat Completions 协议的流式响应（`reasoning` / `message` 分片）；
-2. 以「skill 提示词模板 + 入参」的方式编排业务场景；
-3. 以 `text/event-stream` 把结果实时推给调用方（前端 `fake-agent-front`）。
+1. 用 `WebClient` 非阻塞调用上游模型，把 SSE delta 转成 `message` / `reasoning` 分片；
+2. 以 `text/event-stream` 实时推给调用方，超时与背压贯穿全链路；
+3. 按会话保存多轮问答，下一轮由**后端**拼接历史上下文，并支持图片对话。
+
+此外附带一个「用例评审」单轮场景（skill 提示词模板 + 两个接口），只是本服务的一个示例用法，见文末「附：用例评审场景」。
 
 前端仓库：`fake-agent-front`（同目录的兄弟项目），默认通过 `/api` 代理访问本服务。
 
@@ -16,30 +18,23 @@
 
 | 能力 | 接口 | 说明 |
 | --- | --- | --- |
-| 普通流式对话 | `POST /api/chat/stream` | 传 `prompt`，可附一张图片（`image`），直接转发模型回答 |
-| 用例评审 | `POST /api/case-review/stream` | 传入用例数据 + 可选需求，按 8 大维度输出评审结论 |
-| 补充用例 | `POST /api/case-supplement/stream` | 传入评审结论，输出「总条数 + JSON 用例数组」 |
+| 流式对话 | `POST /api/chat/stream` | 传 `prompt` 或一张图片（`image`）；带 `sessionId` 即延续多轮会话 |
+| 会话列表 | `GET /api/chat/sessions` | 会话 ID、标题与更新时间，按最近更新排序 |
+| 会话详情 | `GET /api/chat/sessions/{id}` | 摘要与完整问答（含图片），不存在时 404 |
 
-两个业务接口彼此独立，但前端会在评审结论流式结束后**自动**把整段结论作为 `reviewResult` 调用补充接口，形成一条无需二次操作的流水线。每次评审独立运行，评审与补充用例仅使用本次请求的数据。
+对话接口是主体；另有两个用例评审相关的单轮接口，见文末附录。
 
-### 聊天历史
+### 多轮会话与历史上下文
 
-普通聊天请求可附带 `sessionId`（UUID）。同一个 ID 延续聊天，省略该字段时沿用单轮调用。服务端把最近最多 20 轮、合计最多 32,000 个 UTF-16 字符的完整历史问答加入模型上下文。历史图片以文字标记传给模型，原图保存在会话文件中供页面恢复。只有正常结束并收到正式回答的轮次才会保存。
+`POST /api/chat/stream` 带 `sessionId`（UUID）即启用会话，省略时是纯单轮、不读写历史。前端只传 `sessionId` 与本轮 `prompt` / `image`，**历史上下文由后端从本地会话文件读取后拼进模型的 `messages`**，不经过前端。
 
-| 接口 | 返回内容 |
-| --- | --- |
-| `GET /api/chat/sessions` | 全部已保存会话的 ID、首条提问生成的标题和更新时间，按最近更新排序 |
-| `GET /api/chat/sessions/{id}` | 所选会话的摘要和完整问答，包括该会话的图片 |
+- **裁剪**：`ChatSessionServiceImpl.history()` 从最近一轮往前累计，最多 20 轮、合计最多 32,000 个 UTF-16 字符（user + assistant 一并计数），超预算即停，旧轮次不再进入请求。历史轮只发文本，带图时降级为 `"[图片] " + prompt`；原图仍存于会话文件供页面恢复。
+- **落盘时机**：`streamTurn()` 用 `Flux.using` 给同一 session 加锁（重复生成返回 `409`），流过程中收集 `message` 分片；正常完成且收到非空回答后才 `commit()` 追加 `ChatTurn`、更新时间并原子替换文件，之后 Controller 才追加 `done`。异常、取消、上游未给完成信号（`requireCompletion`）或空回答都不写文件，避免半截回答污染历史。标题取首条提问压空白后的前 40 个码点，纯图片会话为「图片聊天」。
+- **存储**：默认 `~/.fake-agent/sessions/<UUID>.json`，可用 `--fake-agent.chat.directory=/path/to/sessions` 指定。目录由一个后端实例独占：启动时扫描 `*.json` 的 `summary` 字段在内存建摘要索引，正文按需读取；保存时先写临时文件再 `ATOMIC_MOVE` 替换。文件里只有已提交的轮次。
 
-文件默认保存在 `~/.fake-agent/sessions/<UUID>.json`。可通过 `--fake-agent.chat.directory=/path/to/sessions` 指定目录。目录供一个本地后端实例使用，启动时从文件恢复摘要。每轮成功后原子替换文件，再发送 SSE 的结束事件。
+### 图片对话
 
-### 用例评审的 8 个维度
-
-来自 `skills/case-review/references/review-rules.md`：可执行性、预期结果、覆盖率、金融数据一致性与账务平衡、合规性与监管报送、安全与权限最小化、系统兼容性与环境异构性、业务流程闭环与状态机完整性。核心判据是「新测试人员仅凭用例文字能否独立完成并验证出确定结果」。缺少需求文档时，依赖需求的维度会标注「无法充分判断」，不会臆造需求。
-
-### 补充用例的输出格式
-
-模型被要求只输出两样东西：第一行为「共补充测试用例 N 条」，随后是一个标记为 json 的 Markdown 代码块（三个反引号包裹），内容为 `{"total": N, "json": [...]}`。每条用例包含 `testPointName`、`testContent`、`testProcess`、`condition`、`caseName`、`preCondition`、`steps`（`name` / `description` / `stepExpectedResult`）、`caseProperty`（正例/反例），以及 `priority`（高/中/低）与 `testStage`（SIT/UAT）。评审结论为「通过」时输出 `total: 0, json: []`。
+`/api/chat/stream` 的 `image` 可选：`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组；无图时仍走纯文本字符串，完全向后兼容。图片只在本次请求携带，历史轮次只发文本标记（见上节）。
 
 ---
 
@@ -82,10 +77,10 @@ flowchart TD
 
 | 模块 | 职责 | 关键类 |
 | --- | --- | --- |
-| `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`CaseTaskService`、`SkillPromptService`、`ChatRequest`、`SingleChatRequest`、`CaseTaskRequest`、`LlmChunk`、`OpenAiChatRequest`、`LlmScenario` |
+| `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`ChatSessionService`、`CaseTaskService`、`SkillPromptService`，及 `ChatRequest` / `SingleChatRequest` / `ChatSession` / `ChatTurn` / `SessionSummary` 等 DTO |
 | `fake-agent-dao` | 本地会话文件与摘要索引 | `FileSessionRepository` |
-| `fake-agent-service-impl` | 服务实现、配置绑定、WebClient 声明 | `OpenAiCompatibleLlmService`、`CaseTaskServiceImpl`、`SkillPromptServiceImpl`、`LlmProperties`、`WebClientConfig` |
-| `fake-agent-web` | Controller，只做入参校验与 `LlmChunk` → SSE 转换 | `ChatController`、`CaseReviewController`、`CaseSupplementController` |
+| `fake-agent-service-impl` | 服务实现、配置绑定、WebClient 声明 | `OpenAiCompatibleLlmService`、`ChatSessionServiceImpl`、`CaseTaskServiceImpl`、`SkillPromptServiceImpl`、`LlmProperties`、`WebClientConfig` |
+| `fake-agent-web` | Controller，只做入参校验与 `LlmChunk` → SSE 转换 | `ChatController`（含两个会话 GET）、`CaseReviewController`、`CaseSupplementController` |
 | `fake-agent-app` | `SpringBootApplication`、`application.yml`、`skills/` 资源、可执行 jar | `FakeAgentApplication` |
 
 依赖方向严格由上层指向下层：`web` / `service-impl` 只依赖 `service` 的接口，`app` 负责组装。Controller 不拼提示词、不直接调模型。
@@ -95,33 +90,28 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant C as 前端 / curl
-    participant W as Controller
-    participant T as CaseTaskServiceImpl
-    participant S as SkillPromptServiceImpl
+    participant W as ChatController
     participant L as OpenAiCompatibleLlmService
+    participant S as ChatSessionServiceImpl
     participant M as OpenAI 兼容模型服务
 
-    C->>W: POST JSON (SSE 期望)
-    W->>W: 校验必填字段
-    W->>T: review(request) / supplement(request)
-    T->>S: loadXxxPrompt(request)
-    S->>S: 读模板 + String.format 填充 %s
-    S-->>T: systemPrompt
-    T->>L: streamSingleChat(SingleChatRequest)
+    C->>W: POST /api/chat/stream (prompt / image / sessionId)
+    W->>W: 校验入参
+    W->>L: streamChat(request)
+    L->>S: 有 sessionId 时载入并拼接历史
+    S-->>L: 历史 messages + 本轮输入
     L->>M: POST /v1/chat/completions (stream=true)
     M-->>L: SSE delta (content / reasoning_content)
-    L-->>T: Flux<LlmChunk> (message / reasoning)
-    T-->>W: Flux<LlmChunk>
+    L-->>W: Flux<LlmChunk> (message / reasoning)
+    S->>S: 流正常完成后原子落盘本轮
     W-->>C: SSE: message / reasoning … done
 ```
 
 关键设计：
 
-- **业务提示词放 `system` 角色，`user` 传空字符串**，避免把用户输入与规则混在一起；`LlmService.streamSingleChat` 负责这个消息结构。
-- **`LlmService` 只有两个入口**：`streamChat(ChatRequest)` 用于多轮对话（按 `sessionId` 载入历史、支持图片），`streamSingleChat(SingleChatRequest)` 用于纯单轮（不读写会话历史，供用例评审 / 补充用例使用）。两者的 `profileName` 都是可选字段，为空时回退到 `llm.default-profile`。
-- **场景配置显式传入**：评审与补充两个业务方法都用 `SingleChatRequest` 带上 `LlmScenario.CASE_REVIEW.getProfileName()`，不依赖 `llm.default-profile`；默认 profile 只给普通对话兜底。
-- **Controller 无业务逻辑**：只校验 `caseContent` / `reviewResult` / `prompt` 非空，把 `Flux<LlmChunk>` 映射成 `ServerSentEvent<String>`，并在末尾追加一条 `event: done`、`data: [DONE]`。
-- **skill 只是模板**：`SkillPromptServiceImpl` 从 classpath 读 `.md`，用 `String.format` 填 `%s`，`null` 一律转空字符串。评审模板有 2 个占位符（用例内容、需求），补充模板有 1 个（评审结论）。
+- **`LlmService` 只有两个入口**：`streamChat(ChatRequest)` 用于多轮对话（按 `sessionId` 载入历史、支持图片，见「多轮会话与历史上下文」），`streamSingleChat(SingleChatRequest)` 用于纯单轮（不读写会话历史，供附录里的用例评审场景使用）。两者的 `profileName` 都是可选字段，为空时回退到 `llm.default-profile`。
+- **Controller 无业务逻辑**：只校验入参，把 `Flux<LlmChunk>` 映射成 `ServerSentEvent<String>`，并在末尾追加一条 `event: done`、`data: [DONE]`。
+- **单轮场景的提示词**放 `system` 角色、`user` 传空字符串，由 `SkillPromptServiceImpl` 从 classpath 读 `.md` 模板并用 `String.format` 填 `%s`；详见附录。
 
 ---
 
@@ -163,7 +153,7 @@ return webClientBuilder.build()
 - `.bodyToFlux(SSE_TYPE)`：把上游 SSE 字节流按事件拆开，每个 `data: {...}` 成为 `Flux` 中的一个 `ServerSentEvent<String>` 元素。
 - `.concatMap(this::extractChunk)`：**映射 + 展平**。`extractChunk` 返回的是 `Flux<LlmChunk>`（不是单个 `LlmChunk`），如果换成 `.map(...)`，结果会变成 `Flux<Flux<LlmChunk>>`——流里套流，前端拿到的是「流对象」而不是文本。`concatMap` 把每个事件映射成一个小流，再把这些小流**按顺序首尾相接**，摊平成一条 `Flux<LlmChunk>`。
 
-`extractChunk`（`OpenAiCompatibleLlmService.java:94`）按内容返回三种小流：
+`extractChunk`（`OpenAiCompatibleLlmService`）按内容返回三种小流：
 
 | 返回 | 场景 | 对下游的影响 |
 | --- | --- | --- |
@@ -227,7 +217,7 @@ SSE 是长连接，如果上游发完数据却不关连接、或中途卡死，�
 
 | 层次 | 机制 | 有 `n` 吗 |
 | --- | --- | --- |
-| 前端 JS（`api/chat.js:22,45`） | `reader.read()` 主动拉取；不调用就不从网络缓冲区取数 | 没有 |
+| 前端 JS（`api/chat.js`） | `reader.read()` 主动拉取；不调用就不从网络缓冲区取数 | 没有 |
 | TCP / HTTP | 滑动窗口：浏览器不取数据 → 窗口缩小 → 服务端发送变慢 | 没有（隐式） |
 | 服务端 WebFlux | Netty 写入器按 socket 可写量生成 `request(n)`，沿 Flux 链反向传到 WebClient → 大模型 | **有** |
 
@@ -258,16 +248,8 @@ fake-agent/
     ├── src/main/java/com/fakeagent/FakeAgentApplication.java
     └── src/main/resources/
         ├── application.yml
-        └── skills/
-            ├── case-review/
-            │   ├── SKILL.md                       # 技能定义与执行流程
-            │   └── references/review-rules.md    # 8 维度评审规则（2 个 %s）
-            └── case-supplement/
-                ├── SKILL.md
-                └── references/supplementary.md   # 生成规则与 JSON 示例（1 个 %s）
+        └── skills/                  # 用例评审场景的提示词模板（.md）
 ```
-
-`skills/` 目前放在 `fake-agent-app` 模块，读取走 `ClassPathResource`，因此换到任意模块都可以，只要打包后在 classpath 上的相对路径保持 `skills/...`。
 
 ---
 
@@ -292,18 +274,19 @@ java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar
 ### 快速验证
 
 ```bash
-# 普通对话
+# 单轮对话
 curl -N -X POST http://localhost:8080/api/chat/stream \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"你好"}'
 
-# 用例评审
-curl -N -X POST http://localhost:8080/api/case-review/stream \
+# 多轮：先取会话列表，再用同一个 sessionId 续聊（历史由后端拼接）
+curl http://localhost:8080/api/chat/sessions
+curl -N -X POST http://localhost:8080/api/chat/stream \
   -H 'Content-Type: application/json' \
-  -d '{"caseContent":"1 登录模块\n1.1 输入正确密码登录","requirementContent":"密码 8-20 位"}'
+  -d '{"sessionId":"<UUID>","prompt":"接着刚才的说"}'
 ```
 
-`-N` 必须加，否则 curl 会缓冲住流式输出。
+`-N` 必须加，否则 curl 会缓冲住流式输出。`sessionId` 由调用方生成并复用，首个成功轮次才会写出会话文件。
 
 ---
 
@@ -320,7 +303,7 @@ spring:
     max-in-memory-size: 8MB   # WebFlux 默认仅 256KB，图片转 base64 后会超出
 
 llm:
-  default-profile: case-review       # 普通对话默认使用的场景名
+  default-profile: case-review       # 未指定 profile 时使用的场景名
   timeouts:                          # SSE 流式调用超时
     connect: 10s                     # TCP 建连
     response: 60s                    # 等第一个 SSE 事件（含首 token）
@@ -336,9 +319,8 @@ llm:
 | --- | --- |
 | `spring.codec.max-in-memory-size` | WebFlux 请求体缓冲上限，默认 256KB；图片对话需调大（如 `8MB`） |
 | `llm.default-profile` | 未显式指定 profile 时使用的配置名 |
-| `llm.timeouts.connect` | TCP 建连超时，`Duration` 类型（如 `10s`、`2m`） |
-| `llm.timeouts.response` | 等第一个 SSE 事件的超时，含首 token 等待 |
-| `llm.timeouts.idle` | 流中两次事件的最大间隔，超过即终止 |
+| `llm.timeouts.*` | `connect` / `response` / `idle` 三个 `Duration`（如 `10s`、`2m`），含义见「超时控制」 |
+| `fake-agent.chat.directory` | 会话文件目录，默认 `~/.fake-agent/sessions`；见「多轮会话与历史上下文」 |
 | `llm.profiles.<场景名>.base-url` | OpenAI 兼容服务根地址，代码会自动补 `/chat/completions` |
 | `llm.profiles.<场景名>.api-key` | 以 `Bearer <key>` 放入请求头 |
 | `llm.profiles.<场景名>.model-name` | 请求体 `model` 字段 |
@@ -359,19 +341,15 @@ java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
 
 ## API 文档
 
-三个接口均为 `POST` + `application/json`，返回 `text/event-stream`。
+对话主接口为 `POST` + `application/json`，返回 `text/event-stream`；两个会话 GET 返回 JSON。
 
-| 接口 | 请求体 | 必填字段 |
+| 接口 | 请求体 | 必填 |
 | --- | --- | --- |
-| `/api/chat/stream` | `{"prompt":"...","image":{"data":"<base64>","mediaType":"image/png"}}` | `prompt` 或 `image` 至少一个 |
-| `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent`（需求可选） |
-| `/api/case-supplement/stream` | `{"reviewResult":"..."}` | `reviewResult` |
+| `/api/chat/stream` | `{"sessionId":"<UUID>","prompt":"...","image":{"data":"<base64>","mediaType":"image/png"},"profileName":"..."}` | `prompt` 或 `image` 至少一个 |
+| `/api/chat/sessions` | — | — |
+| `/api/chat/sessions/{id}` | — | `{id}` 为 UUID，不存在返回 404 |
 
-`CaseTaskRequest` 是评审与补充共用的 DTO：评审用前两个字段，补充用 `reviewResult`。必填字段为空时返回 `400 Bad Request`。
-
-`/api/chat/stream` 还有两个可选字段：`sessionId`（UUID，带上即启用多轮会话，历史上下文由后端从本地会话文件读取拼接，前端不传历史）和 `profileName`（场景配置名，留空用 `llm.default-profile`）。
-
-**图片对话**：`/api/chat/stream` 的 `image` 可选，`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组发给模型；无图时仍走纯文本字符串，完全向后兼容。
+`/api/chat/stream` 的可选字段：`sessionId`（UUID，带上即启用多轮会话，历史由后端拼接、前端不传历史）、`image`（见「图片对话」）、`profileName`（留空用 `llm.default-profile`）。必填不满足或媒体类型非法时返回 `400`；会话的读写、裁剪与落盘见「多轮会话与历史上下文」。
 
 ### SSE 事件
 
@@ -414,11 +392,30 @@ data: [DONE]
 
 - **Lombok 注解处理器**：父 pom 的 `maven-compiler-plugin` 显式声明了 `annotationProcessorPaths`（1.18.48），因为新版本 JDK 下 Boot 2.7 默认管理的 Lombok 过旧会导致 getter/setter 不生成。
 - **`WebClient.Builder`**：`WebClientConfig` 显式声明该 Bean，避免在某些启动方式下拿不到 builder。
-- **修改 skill 提示词后必须重新打包**：`.md` 是打进 jar 的 classpath 资源，直接改源文件不会影响正在运行的 jar。
-- 聊天会话由 `fake-agent-dao` 写入本地 JSON 文件。评审与补充用例为独立的单次任务。
+
+---
+
+## 附：用例评审场景
+
+一个附带的**单轮示例场景**，用来展示「skill 提示词模板 + 入参」的编排方式，不参与对话主链路。提示词放 `system` 角色、`user` 传空字符串；`SkillPromptServiceImpl` 从 classpath 读 `.md`，用 `String.format` 填 `%s`，`null` 一律转空字符串（评审模板 2 个占位符，补充模板 1 个）。模板在 `skills/` 下，读取走 `ClassPathResource`，**改完必须重新打包**才会生效。
+
+| 接口 | 请求体 | 必填 |
+| --- | --- | --- |
+| `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent`（需求可选） |
+| `/api/case-supplement/stream` | `{"reviewResult":"..."}` | `reviewResult` |
+
+`CaseTaskRequest` 是两者共用的 DTO，必填为空返回 `400`。评审按 8 个维度输出结论（规则见 `skills/case-review/references/review-rules.md`，核心判据是「新测试人员仅凭用例文字能否独立完成并验证出确定结果」）；补充用例要求输出「共补充测试用例 N 条」+ 一个 json 代码块 `{"total": N, "json": [...]}`，每条含 `testPointName` / `testContent` / `testProcess` / `condition` / `caseName` / `preCondition` / `steps` / `caseProperty` / `priority` / `testStage`，评审通过时为 `total: 0, json: []`。
+
+两个接口彼此独立，前端在评审结论流式结束后**自动**把整段结论作为 `reviewResult` 调用补充接口。它们是单轮任务、不进入聊天历史，且通过 `SingleChatRequest` 显式带上 `LlmScenario.CASE_REVIEW.getProfileName()`，不依赖 `llm.default-profile`。
+
+```bash
+curl -N -X POST http://localhost:8080/api/case-review/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"caseContent":"1 登录模块\n1.1 输入正确密码登录","requirementContent":"密码 8-20 位"}'
+```
 
 ---
 
 ## 相关仓库
 
-- 前端：[`fake-agent-front`](../fake-agent-front/README.md) —— React 19 + Vite 7，提供对话与用例评审三栏工作台。
+- 前端：[`fake-agent-front`](../fake-agent-front/README.md) —— React 19 + Vite 7，提供对话界面与会话管理，另附用例评审工作台。

@@ -56,7 +56,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
     }
 
     Flux<LlmChunk> streamTurn(ChatRequest request,
-            Function<List<OpenAiChatRequest.Message>, Flux<LlmChunk>> generate) {
+                              Function<List<OpenAiChatRequest.Message>, Flux<LlmChunk>> generate) {
         UUID id = request.getSessionId();
         return Flux.using(() -> {
             if (!active.add(id)) {
