@@ -8,12 +8,12 @@ import lombok.NoArgsConstructor;
 import com.fakeagent.model.llm.ImageData;
 
 import java.io.Serializable;
+import java.util.UUID;
 
 /**
  * 对外暴露的对话入参。
  *
- * <p>当前仅包含 prompt；后续需要场景切换时，建议作为请求头或独立参数传入，
- * 保持该对象只承载对话内容。
+ * sessionId 可选，缺省时使用单轮对话。
  */
 @Data
 @Builder
@@ -23,6 +23,7 @@ public class ChatRequest implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    private UUID sessionId;
     private String prompt;
 
     /** 可选：附带的一张图片 */

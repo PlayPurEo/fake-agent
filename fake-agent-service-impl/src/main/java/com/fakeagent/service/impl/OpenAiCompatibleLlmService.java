@@ -25,6 +25,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 通过 OpenAI Chat Completions 协议调用大模型（Strata 的 /v1 端点即走此协议）。
@@ -51,6 +52,9 @@ public class OpenAiCompatibleLlmService implements LlmService {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private ChatSessionServiceImpl sessions;
+
     @Override
     public Flux<LlmChunk> streamChat(String prompt) {
         return streamChat(prompt, properties.getDefaultProfile());
@@ -58,8 +62,16 @@ public class OpenAiCompatibleLlmService implements LlmService {
 
     @Override
     public Flux<LlmChunk> streamChat(ChatRequest request) {
-        List<OpenAiChatRequest.Message> messages = buildMessages(request.getPrompt(), request.getImage());
-        return stream(messages, properties.getDefaultProfile());
+        List<OpenAiChatRequest.Message> current = buildMessages(
+                request.getPrompt() == null ? "" : request.getPrompt(), request.getImage());
+        String profile = properties.getDefaultProfile();
+        if (request.getSessionId() == null) {
+            return stream(current, profile);
+        }
+        return sessions.streamTurn(request, history -> {
+            history.addAll(current);
+            return stream(history, profile, true);
+        });
     }
 
     @Override
@@ -118,6 +130,11 @@ public class OpenAiCompatibleLlmService implements LlmService {
     }
 
     private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName) {
+        return stream(messages, profileName, false);
+    }
+
+    private Flux<LlmChunk> stream(List<OpenAiChatRequest.Message> messages, String profileName,
+            boolean requireCompletion) {
         LlmProperties.Profile profile = properties.requireProfile(profileName);
         LlmProperties.Timeouts timeouts = properties.getTimeouts();
         Duration idle = timeouts.getIdle();
@@ -129,7 +146,7 @@ public class OpenAiCompatibleLlmService implements LlmService {
                 .stream(true)
                 .build();
 
-        return webClientBuilder.build()
+        Flux<ServerSentEvent<String>> events = webClientBuilder.build()
                 .post()
                 .uri(uri)
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + profile.getApiKey())
@@ -143,17 +160,37 @@ public class OpenAiCompatibleLlmService implements LlmService {
                 .onErrorMap(TimeoutException.class, e -> new IllegalStateException(
                         "Upstream LLM stream timed out (no first event within "
                                 + timeouts.getResponse() + " or idle gap over "
-                                + idle + ")", e))
-                .concatMap(this::extractChunk);
+                                + idle + ")", e));
+        if (!requireCompletion) {
+            return events.concatMap(this::extractChunk);
+        }
+        return Flux.defer(() -> {
+            AtomicBoolean finished = new AtomicBoolean();
+            return events.concatMap(event -> extractChunk(event, finished))
+                    .concatWith(Mono.defer(() -> finished.get() ? Mono.empty()
+                            : Mono.error(new IllegalStateException("Incomplete upstream chat stream"))));
+        });
     }
 
     private Flux<LlmChunk> extractChunk(ServerSentEvent<String> event) {
+        return extractChunk(event, null);
+    }
+
+    private Flux<LlmChunk> extractChunk(ServerSentEvent<String> event,
+            AtomicBoolean finished) {
         String data = event.data();
+        if (finished != null && "[DONE]".equals(data == null ? "" : data.trim())) {
+            finished.set(true);
+        }
         if (data == null || data.isBlank() || "[DONE]".equals(data.trim())) {
             return Flux.empty();
         }
         try {
-            JsonNode delta = objectMapper.readTree(data).path("choices").path(0).path("delta");
+            JsonNode choice = objectMapper.readTree(data).path("choices").path(0);
+            if (finished != null && choice.hasNonNull("finish_reason")) {
+                finished.set(true);
+            }
+            JsonNode delta = choice.path("delta");
 
             JsonNode content = delta.path("content");
             if (!content.isMissingNode() && !content.isNull() && !content.asText().isEmpty()) {

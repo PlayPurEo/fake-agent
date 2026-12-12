@@ -20,7 +20,18 @@
 | 用例评审 | `POST /api/case-review/stream` | 传入用例数据 + 可选需求，按 8 大维度输出评审结论 |
 | 补充用例 | `POST /api/case-supplement/stream` | 传入评审结论，输出「总条数 + JSON 用例数组」 |
 
-两个业务接口彼此独立，但前端会在评审结论流式结束后**自动**把整段结论作为 `reviewResult` 调用补充接口，形成一条无需二次操作的流水线。后端不保存会话、不落库，所有内容都由调用方传入。
+两个业务接口彼此独立，但前端会在评审结论流式结束后**自动**把整段结论作为 `reviewResult` 调用补充接口，形成一条无需二次操作的流水线。每次评审独立运行，评审与补充用例仅使用本次请求的数据。
+
+### 聊天历史
+
+普通聊天请求可附带 `sessionId`（UUID）。同一个 ID 延续聊天，省略该字段时沿用单轮调用。服务端把最近最多 20 轮、合计最多 32,000 个 UTF-16 字符的完整历史问答加入模型上下文。历史图片以文字标记传给模型，原图保存在会话文件中供页面恢复。只有正常结束并收到正式回答的轮次才会保存。
+
+| 接口 | 返回内容 |
+| --- | --- |
+| `GET /api/chat/sessions` | 全部已保存会话的 ID、首条提问生成的标题和更新时间，按最近更新排序 |
+| `GET /api/chat/sessions/{id}` | 所选会话的摘要和完整问答，包括该会话的图片 |
+
+文件默认保存在 `~/.fake-agent/sessions/<UUID>.json`。可通过 `--fake-agent.chat.directory=/path/to/sessions` 指定目录。目录供一个本地后端实例使用，启动时从文件恢复摘要。每轮成功后原子替换文件，再发送 SSE 的结束事件。
 
 ### 用例评审的 8 个维度
 
@@ -59,19 +70,20 @@ flowchart TD
     WEB["fake-agent-web<br/>Controller / HTTP 入参校验 / SSE 封装"]
     IMPL["fake-agent-service-impl<br/>Service 实现 / 配置类 / WebClient"]
     SVC["fake-agent-service<br/>Service 接口 / DTO / 枚举 / LLM 模型对象"]
-    DAO["fake-agent-dao<br/>数据访问层占位"]
+    DAO["fake-agent-dao<br/>会话文件读写"]
 
     APP --> WEB
     APP --> IMPL
     WEB --> SVC
     IMPL --> SVC
     IMPL --> DAO
+    DAO --> SVC
 ```
 
 | 模块 | 职责 | 关键类 |
 | --- | --- | --- |
 | `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`CaseTaskService`、`SkillPromptService`、`ChatRequest`、`CaseTaskRequest`、`LlmChunk`、`OpenAiChatRequest`、`LlmScenario` |
-| `fake-agent-dao` | 数据访问层占位，当前只有 `package-info.java` | — |
+| `fake-agent-dao` | 本地会话文件与摘要索引 | `FileSessionRepository` |
 | `fake-agent-service-impl` | 服务实现、配置绑定、WebClient 声明 | `OpenAiCompatibleLlmService`、`CaseTaskServiceImpl`、`SkillPromptServiceImpl`、`LlmProperties`、`WebClientConfig` |
 | `fake-agent-web` | Controller，只做入参校验与 `LlmChunk` → SSE 转换 | `ChatController`、`CaseReviewController`、`CaseSupplementController` |
 | `fake-agent-app` | `SpringBootApplication`、`application.yml`、`skills/` 资源、可执行 jar | `FakeAgentApplication` |
@@ -236,7 +248,7 @@ fake-agent/
 ├── AGENTS.md                        # 开发约定（对象类、语法、注入方式、Service 入参、模块结构）
 ├── fake-agent-service/              # 接口 + model
 │   └── src/main/java/com/fakeagent/{service,model/{dto,enums,llm}}/
-├── fake-agent-dao/                  # DAO 占位
+├── fake-agent-dao/                  # 本地会话文件仓库
 ├── fake-agent-service-impl/         # 实现 + 配置
 │   └── src/main/java/com/fakeagent/{service/impl,config}/
 ├── fake-agent-web/                  # Controller
@@ -400,7 +412,7 @@ data: [DONE]
 - **Lombok 注解处理器**：父 pom 的 `maven-compiler-plugin` 显式声明了 `annotationProcessorPaths`（1.18.48），因为新版本 JDK 下 Boot 2.7 默认管理的 Lombok 过旧会导致 getter/setter 不生成。
 - **`WebClient.Builder`**：`WebClientConfig` 显式声明该 Bean，避免在某些启动方式下拿不到 builder。
 - **修改 skill 提示词后必须重新打包**：`.md` 是打进 jar 的 classpath 资源，直接改源文件不会影响正在运行的 jar。
-- **当前无持久化**：`fake-agent-dao` 只是占位，会话与结果都不落库。
+- 聊天会话由 `fake-agent-dao` 写入本地 JSON 文件。评审与补充用例为独立的单次任务。
 
 ---
 
