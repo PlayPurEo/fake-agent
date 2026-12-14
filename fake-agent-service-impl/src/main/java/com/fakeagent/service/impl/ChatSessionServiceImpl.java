@@ -1,5 +1,6 @@
 package com.fakeagent.service.impl;
 
+import com.fakeagent.config.AuthContext;
 import com.fakeagent.dao.FileSessionRepository;
 import com.fakeagent.model.dto.ChatRequest;
 import com.fakeagent.model.dto.ChatSession;
@@ -36,7 +37,8 @@ public class ChatSessionServiceImpl implements ChatSessionService {
 
     private static final int MAX_HISTORY_CHARS = 32000;
 
-    private final Set<UUID> active = ConcurrentHashMap.newKeySet();
+    /** 生成中的会话互斥锁，key 为 {@code userId + ":" + id}，避免跨用户同 ID 互相阻塞。 */
+    private final Set<String> active = ConcurrentHashMap.newKeySet();
 
     @Autowired
     private ObjectMapper mapper;
@@ -46,71 +48,92 @@ public class ChatSessionServiceImpl implements ChatSessionService {
 
     private FileSessionRepository repository;
 
+    /** 打开会话根目录并初始化按用户分目录的文件仓储。 */
     @PostConstruct
     void initialize() throws IOException {
         repository = new FileSessionRepository(Path.of(directory), mapper);
     }
 
-    public List<SessionSummary> list() {
-        return repository.list();
-    }
-
-    public Mono<ChatSession> find(UUID id) {
-        return Mono.fromCallable(() -> repository.find(id).orElseThrow(() ->
-                        new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown chat session")))
-                .subscribeOn(Schedulers.boundedElastic());
+    @Override
+    public Mono<List<SessionSummary>> list() {
+        return AuthContext.currentUserId().map(repository::list);
     }
 
     @Override
-    public void delete(UUID id) {
-        if (active.contains(id)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Session is generating");
-        }
-        try {
-            repository.delete(id);
-        } catch (IOException e) {
-            throw new IllegalStateException("Failed to delete chat session", e);
-        }
+    public Mono<ChatSession> find(UUID id) {
+        return AuthContext.currentUserId()
+                .flatMap(userId -> Mono.fromCallable(() -> repository.find(userId, id).orElseThrow(() ->
+                                new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown chat session")))
+                        .subscribeOn(Schedulers.boundedElastic()));
     }
 
+    @Override
+    public Mono<Void> delete(UUID id) {
+        return AuthContext.currentUserId()
+                .flatMap(userId -> Mono.<Void>fromRunnable(() -> {
+                    if (active.contains(lockKey(userId, id))) {
+                        throw new ResponseStatusException(HttpStatus.CONFLICT, "Session is generating");
+                    }
+                    try {
+                        repository.delete(userId, id);
+                    } catch (IOException e) {
+                        throw new IllegalStateException("Failed to delete chat session", e);
+                    }
+                }).subscribeOn(Schedulers.boundedElastic()).then());
+    }
+
+    /**
+     * 以当前用户身份流式生成一轮回答，并在正常结束时提交落盘。
+     *
+     * <p>身份从 {@code AuthContext.currentUserId()} 读取，锁 key 为
+     * {@code userId + ":" + id}；{@code Flux.using} 保证锁在正常完成（commit 的 finally）
+     * 与取消/出错（cleanup 回调）两条路径上各释放一次，{@code AtomicBoolean finalized}
+     * 确保只执行一次。
+     */
     Flux<LlmChunk> streamTurn(ChatRequest request,
                               Function<List<OpenAiChatRequest.Message>, Flux<LlmChunk>> generate) {
         UUID id = request.getSessionId();
-        return Flux.using(() -> {
-            if (!active.add(id)) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, "Session already generating");
-            }
-            return new AtomicBoolean();
-        }, finalized -> Mono.fromCallable(() -> repository.find(id).orElseGet(() -> newSession(request)))
-                .subscribeOn(Schedulers.boundedElastic())
-                .flatMapMany(session -> {
-                    StringBuilder answer = new StringBuilder();
-                    long start = System.currentTimeMillis();
-                    return generate.apply(history(session.getTurns()))
-                            .doOnNext(chunk -> {
-                                if ("message".equals(chunk.getType())) {
-                                    answer.append(chunk.getText());
-                                }
-                            })
-                            .concatWith(Mono.fromCallable(() -> {
-                                if (finalized.compareAndSet(false, true)) {
-                                    // A cancellation during the file write must not release the session early.
-                                    try {
-                                        commit(session, request, answer.toString(), start);
-                                    } finally {
-                                        active.remove(id);
+        return AuthContext.currentUserId().flatMapMany(userId -> {
+            String key = lockKey(userId, id);
+            return Flux.using(() -> {
+                if (!active.add(key)) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT, "Session already generating");
+                }
+                return new AtomicBoolean();
+            }, finalized -> Mono.fromCallable(() -> repository.find(userId, id)
+                            .orElseGet(() -> newSession(request)))
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .flatMapMany(session -> {
+                        StringBuilder answer = new StringBuilder();
+                        long start = System.currentTimeMillis();
+                        return generate.apply(history(session.getTurns()))
+                                .doOnNext(chunk -> {
+                                    if ("message".equals(chunk.getType())) {
+                                        answer.append(chunk.getText());
                                     }
-                                }
-                                return true;
-                            }).subscribeOn(Schedulers.boundedElastic()).then(Mono.<LlmChunk>empty()));
-                }), finalized -> {
-            if (finalized.compareAndSet(false, true)) {
-                active.remove(id);
-            }
+                                })
+                                .concatWith(Mono.fromCallable(() -> {
+                                    if (finalized.compareAndSet(false, true)) {
+                                        // A cancellation during the file write must not release the session early.
+                                        try {
+                                            commit(userId, session, request, answer.toString(), start);
+                                        } finally {
+                                            active.remove(key);
+                                        }
+                                    }
+                                    return true;
+                                }).subscribeOn(Schedulers.boundedElastic()).then(Mono.<LlmChunk>empty()));
+                    }), finalized -> {
+                if (finalized.compareAndSet(false, true)) {
+                    active.remove(key);
+                }
+            });
         });
     }
 
-    private void commit(ChatSession session, ChatRequest request, String answer, long start) throws IOException {
+    /** 追加一轮问答并原子写入当前用户目录；在正常完成路径的 finally 中由调用方释放锁。 */
+    private void commit(String userId, ChatSession session, ChatRequest request,
+                        String answer, long start) throws IOException {
         if (answer.isEmpty()) {
             throw new IllegalStateException("Model returned no answer");
         }
@@ -119,7 +142,12 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                 .image(request.getImage()).answer(answer).timestamp(now)
                 .durationSeconds(Math.max(1, (now - start) / 1000)).build());
         session.getSummary().setUpdatedAt(now);
-        repository.save(session);
+        repository.save(userId, session);
+    }
+
+    /** 复合锁 key：同一会话 ID 在不同用户下互不阻塞。 */
+    private String lockKey(String userId, UUID id) {
+        return userId + ":" + id;
     }
 
     private ChatSession newSession(ChatRequest request) {

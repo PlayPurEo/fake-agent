@@ -20,7 +20,6 @@ import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 import java.util.Set;
 import java.util.List;
@@ -36,23 +35,47 @@ public class ChatController {
     @Autowired
     private ChatSessionService sessions;
 
+    /**
+     * 列出当前用户的会话摘要，仅当前用户会话。
+     *
+     * <p>身份由 Service 层从 Reactor Context 读取，未登录以 {@code 401 UNAUTHORIZED} 终止；
+     * 归属不匹配的会话不出现在结果中；没有会话时返回空列表。
+     *
+     * @return 当前用户的会话摘要列表
+     */
     @GetMapping("/sessions")
-    public List<SessionSummary> sessions() {
+    public Mono<List<SessionSummary>> sessions() {
         return sessions.list();
     }
 
+    /**
+     * 按 ID 读取当前用户的完整会话，仅当前用户会话，查不到或归属不匹配时 {@code 404 NOT_FOUND}。
+     *
+     * @param id 会话 ID
+     * @return 会话内容；仅在当前用户目录中查找
+     */
     @GetMapping("/sessions/{id}")
     public Mono<ChatSession> session(@PathVariable UUID id) {
         return sessions.find(id);
     }
 
+    /**
+     * 删除当前用户的会话，仅当前用户会话，查不到或归属不匹配时视为不存在（幂等）；
+     * 正在生成回答时返回 {@code 409 CONFLICT}。
+     *
+     * @param id 会话 ID
+     * @return 删除完成时结束的空 {@code Mono}
+     */
     @DeleteMapping("/sessions/{id}")
     public Mono<Void> deleteSession(@PathVariable UUID id) {
-        return Mono.fromRunnable(() -> sessions.delete(id)).subscribeOn(Schedulers.boundedElastic()).then();
+        return sessions.delete(id);
     }
 
     /**
-     * 流式对话接口：curl -N -X POST http://localhost:8080/api/chat/stream \
+     * 流式对话接口，仅当前用户会话：历史只从本用户会话拼，回答只写入本用户目录，
+     * 查不到归属不匹配的会话以 {@code 404 NOT_FOUND} 处理。
+     *
+     * <p>curl -N -X POST http://localhost:8080/api/chat/stream \
      *   -H 'Content-Type: application/json' -d '{"prompt":"你好"}'
      */
     @PostMapping(value = "/stream",
