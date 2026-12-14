@@ -31,13 +31,19 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class ChatSessionServiceImpl implements ChatSessionService {
+
     private static final int MAX_CONTEXT_TURNS = 20;
+
     private static final int MAX_HISTORY_CHARS = 32000;
+
     private final Set<UUID> active = ConcurrentHashMap.newKeySet();
+
     @Autowired
     private ObjectMapper mapper;
+
     @Value("${fake-agent.chat.directory:${user.home}/.fake-agent/sessions}")
     private String directory;
+
     private FileSessionRepository repository;
 
     @PostConstruct
@@ -51,7 +57,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
 
     public Mono<ChatSession> find(UUID id) {
         return Mono.fromCallable(() -> repository.find(id).orElseThrow(() ->
-                new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown chat session")))
+                        new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown chat session")))
                 .subscribeOn(Schedulers.boundedElastic());
     }
 
