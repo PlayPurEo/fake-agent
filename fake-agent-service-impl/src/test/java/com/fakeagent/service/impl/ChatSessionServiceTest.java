@@ -2,6 +2,7 @@ package com.fakeagent.service.impl;
 
 import com.fakeagent.model.dto.ChatRequest;
 import com.fakeagent.model.dto.ChatSession;
+import com.fakeagent.model.dto.SessionSummary;
 import com.fakeagent.model.llm.LlmChunk;
 import com.fakeagent.model.llm.OpenAiChatRequest;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -67,6 +68,8 @@ class ChatSessionServiceTest {
         ChatSession stored = restarted.find(id).block();
         assertEquals(2, stored.getTurns().size());
         assertEquals("小林", stored.getTurns().get(1).getAnswer());
+        assertTrue(stored.getTurns().get(0).getDurationSeconds() >= 0,
+                "耗时应随会话持久化，重启后仍可读取");
         assertEquals("我的名字是小林", stored.getSummary().getTitle());
         assertEquals(id, restarted.list().get(0).getSessionId());
     }
@@ -91,6 +94,22 @@ class ChatSessionServiceTest {
         assertTrue(open().list().isEmpty());
         service.streamTurn(request, history -> Flux.just(answer("完整"))).blockLast();
         assertEquals(1, open().find(request.getSessionId()).block().getTurns().size());
+    }
+
+    @Test
+    void deletesSessionAndKeepsOthersAfterRestart() throws IOException {
+        ChatSessionServiceImpl service = open();
+        UUID keep = UUID.randomUUID();
+        UUID remove = UUID.randomUUID();
+        service.streamTurn(request(keep, "保留这个"), history -> Flux.just(answer("收到"))).blockLast();
+        service.streamTurn(request(remove, "删掉这个"), history -> Flux.just(answer("收到"))).blockLast();
+        assertEquals(2, open().list().size());
+
+        service.delete(remove);
+
+        assertEquals(List.of(keep), open().list().stream()
+                .map(SessionSummary::getSessionId).collect(Collectors.toList()));
+        assertEquals(1, open().list().size());
     }
 
     @Test

@@ -19,4 +19,7 @@ public class ChatTurn implements Serializable {
     private ImageData image;
     private String answer;
     private long timestamp;
+
+    /** 本轮生成耗时（秒），随会话持久化，供前端恢复后继续显示 */
+    private long durationSeconds;
 }

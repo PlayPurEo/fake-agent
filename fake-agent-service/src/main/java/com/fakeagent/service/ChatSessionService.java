@@ -10,4 +10,5 @@ import java.util.UUID;
 public interface ChatSessionService {
     List<SessionSummary> list();
     Mono<ChatSession> find(UUID id);
+    void delete(UUID id);
 }

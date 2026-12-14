@@ -21,6 +21,7 @@
 | 流式对话 | `POST /api/chat/stream` | 传 `prompt` 或一张图片（`image`）；带 `sessionId` 即延续多轮会话 |
 | 会话列表 | `GET /api/chat/sessions` | 会话 ID、标题与更新时间，按最近更新排序 |
 | 会话详情 | `GET /api/chat/sessions/{id}` | 摘要与完整问答（含图片），不存在时 404 |
+| 删除会话 | `DELETE /api/chat/sessions/{id}` | 删除会话文件与索引；正在生成时返回 409，重复删除幂等 |
 
 对话接口是主体；另有两个用例评审相关的单轮接口，见文末附录。
 
@@ -29,8 +30,8 @@
 `POST /api/chat/stream` 带 `sessionId`（UUID）即启用会话，省略时是纯单轮、不读写历史。前端只传 `sessionId` 与本轮 `prompt` / `image`，**历史上下文由后端从本地会话文件读取后拼进模型的 `messages`**，不经过前端。
 
 - **裁剪**：`ChatSessionServiceImpl.history()` 从最近一轮往前累计，最多 20 轮、合计最多 32,000 个 UTF-16 字符（user + assistant 一并计数），超预算即停，旧轮次不再进入请求。历史轮只发文本，带图时降级为 `"[图片] " + prompt`；原图仍存于会话文件供页面恢复。
-- **落盘时机**：`streamTurn()` 用 `Flux.using` 给同一 session 加锁（重复生成返回 `409`），流过程中收集 `message` 分片；正常完成且收到非空回答后才 `commit()` 追加 `ChatTurn`、更新时间并原子替换文件，之后 Controller 才追加 `done`。异常、取消、上游未给完成信号（`requireCompletion`）或空回答都不写文件，避免半截回答污染历史。标题取首条提问压空白后的前 40 个码点，纯图片会话为「图片聊天」。
-- **存储**：默认 `~/.fake-agent/sessions/<UUID>.json`，可用 `--fake-agent.chat.directory=/path/to/sessions` 指定。目录由一个后端实例独占：启动时扫描 `*.json` 的 `summary` 字段在内存建摘要索引，正文按需读取；保存时先写临时文件再 `ATOMIC_MOVE` 替换。文件里只有已提交的轮次。
+- **落盘时机**：`streamTurn()` 用 `Flux.using` 给同一 session 加锁（重复生成返回 `409`），流过程中收集 `message` 分片；正常完成且收到非空回答后才 `commit()` 追加 `ChatTurn`（含 `durationSeconds` 耗时）、更新时间并原子替换文件，之后 Controller 才追加 `done`。异常、取消、上游未给完成信号（`requireCompletion`）或空回答都不写文件，避免半截回答污染历史。标题取首条提问压空白后的前 40 个码点，纯图片会话为「图片聊天」。
+- **存储**：默认 `~/.fake-agent/sessions/<UUID>.json`，可用 `--fake-agent.chat.directory=/path/to/sessions` 指定。目录由一个后端实例独占：启动时扫描 `*.json` 的 `summary` 字段在内存建摘要索引，正文按需读取；保存时先写临时文件再 `ATOMIC_MOVE` 替换；删除会话删除对应文件并移出索引（生成中的会话不可删，返回 `409`）。文件里只有已提交的轮次。
 
 ### 图片对话
 

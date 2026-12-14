@@ -79,6 +79,11 @@ public class FileSessionRepository {
         }
     }
 
+    public void delete(UUID id) throws IOException {
+        Files.deleteIfExists(path(id));
+        index.remove(id);
+    }
+
     private Path path(UUID id) {
         return directory.resolve(id + ".json");
     }

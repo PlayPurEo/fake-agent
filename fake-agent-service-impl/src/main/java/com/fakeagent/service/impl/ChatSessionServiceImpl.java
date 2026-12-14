@@ -55,6 +55,18 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                 .subscribeOn(Schedulers.boundedElastic());
     }
 
+    @Override
+    public void delete(UUID id) {
+        if (active.contains(id)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Session is generating");
+        }
+        try {
+            repository.delete(id);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to delete chat session", e);
+        }
+    }
+
     Flux<LlmChunk> streamTurn(ChatRequest request,
                               Function<List<OpenAiChatRequest.Message>, Flux<LlmChunk>> generate) {
         UUID id = request.getSessionId();
@@ -67,6 +79,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                 .subscribeOn(Schedulers.boundedElastic())
                 .flatMapMany(session -> {
                     StringBuilder answer = new StringBuilder();
+                    long start = System.currentTimeMillis();
                     return generate.apply(history(session.getTurns()))
                             .doOnNext(chunk -> {
                                 if ("message".equals(chunk.getType())) {
@@ -77,7 +90,7 @@ public class ChatSessionServiceImpl implements ChatSessionService {
                                 if (finalized.compareAndSet(false, true)) {
                                     // A cancellation during the file write must not release the session early.
                                     try {
-                                        commit(session, request, answer.toString());
+                                        commit(session, request, answer.toString(), start);
                                     } finally {
                                         active.remove(id);
                                     }
@@ -91,13 +104,14 @@ public class ChatSessionServiceImpl implements ChatSessionService {
         });
     }
 
-    private void commit(ChatSession session, ChatRequest request, String answer) throws IOException {
+    private void commit(ChatSession session, ChatRequest request, String answer, long start) throws IOException {
         if (answer.isEmpty()) {
             throw new IllegalStateException("Model returned no answer");
         }
         long now = System.currentTimeMillis();
         session.getTurns().add(ChatTurn.builder().prompt(request.getPrompt())
-                .image(request.getImage()).answer(answer).timestamp(now).build());
+                .image(request.getImage()).answer(answer).timestamp(now)
+                .durationSeconds(Math.max(1, (now - start) / 1000)).build());
         session.getSummary().setUpdatedAt(now);
         repository.save(session);
     }
