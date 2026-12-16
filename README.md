@@ -8,52 +8,48 @@
 2. 以 `text/event-stream` 实时推给调用方，超时与背压贯穿全链路；
 3. 按会话保存多轮问答，下一轮由**后端**拼接历史上下文，并支持图片对话。
 
-此外附带一个「用例评审」单轮场景（skill 提示词模板 + 两个接口），只是本服务的一个示例用法，见文末「附：用例评审场景」。
-
-前端仓库：`fake-agent-front`（同目录的兄弟项目），默认通过 `/api` 代理访问本服务。
+另有一个「用例评审」单轮示例场景（见附录）。前端仓库：`fake-agent-front`（同目录的兄弟项目），默认通过 `/api` 代理访问本服务。
 
 ---
 
-## 功能概览
+## 快速开始
 
-| 能力 | 接口 | 说明 |
-| --- | --- | --- |
-| 流式对话 | `POST /api/chat/stream` | 传 `prompt` 或一张图片（`image`）；带 `sessionId` 即延续多轮会话 |
-| 会话列表 | `GET /api/chat/sessions` | 会话 ID、标题与更新时间，按最近更新排序 |
-| 会话详情 | `GET /api/chat/sessions/{id}` | 摘要与完整问答（含图片），跨用户 / 不存在返回 404 |
-| 删除会话 | `DELETE /api/chat/sessions/{id}` | 删除会话文件与索引；正在生成时返回 409，重复删除幂等 |
+### 环境要求
 
-对话接口是主体；白名单之外的 `/api/**` 未登录一律返回 **401 + JSON**（不重定向），登录与账号接口见下表。另有两个用例评审单轮接口，见文末附录。
+- JDK 11+（构建机可用更高版本，产物按 11 编译）
+- Maven 3.6+
+- 一个可用的 OpenAI 兼容模型服务，且 `/v1/chat/completions` 支持 `stream=true`
 
-### 多轮会话与历史上下文
+### 构建与启动
 
-`POST /api/chat/stream` 带 `sessionId`（UUID）即启用会话，省略时是纯单轮、不读写历史。前端请求体只带 `sessionId` 与本轮 `prompt` / `image`；**身份由后端从 Reactor Context（`ReactiveSecurityContextHolder`）读取，不来自请求体**，历史上下文也由后端从本地会话文件读取后拼进模型的 `messages`。
+```bash
+cd fake-agent
+mvn clean package
+java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar
+```
 
-- **裁剪**：`ChatSessionServiceImpl.history()` 从最近一轮往前累计，最多 20 轮、合计最多 32,000 个 UTF-16 字符（user + assistant 一并计数），超预算即停，旧轮次不再进入请求。历史轮只发文本，带图时降级为 `"[图片] " + prompt`；原图仍存于会话文件供页面恢复。
-- **落盘时机**：`streamTurn()` 用 `Flux.using` 按 `(userId, sessionId)` 复合键给同一会话加锁（重复生成返回 `409`），流过程中收集 `message` 分片；正常完成且收到非空回答后才 `commit()` 追加 `ChatTurn`（含 `durationSeconds` 耗时）、更新时间并原子替换文件，之后 Controller 才追加 `done`。异常、取消、上游未给完成信号（`requireCompletion`）或空回答都不写文件，避免半截回答污染历史。标题取首条提问压空白后的前 40 个码点，纯图片会话为「图片聊天」。`ChatSessionService` 的 `list()` / `delete()` 现返回 `Mono<List<SessionSummary>>` / `Mono<Void>`，`find()` / `streamTurn()` 内部从 Reactor Context 取 userId，接口参数列表不变。
-- **存储与隔离**：默认 `~/.fake-agent/sessions/<userId>/<UUID>.json`，`--fake-agent.chat.directory` 指定根目录；账号存 `~/.fake-agent/users.json`（`--fake-agent.auth.directory` 覆盖该目录），权限 `rw-------`，只存账号名 + BCrypt 哈希，`roles` 预留（admin 为 `ADMIN`、注册用户 `USER`，第一版不做接口级角色区分），内置 `admin/admin` 仅在账号表为空时种子化一次、重启不覆盖已改密码。`FileSessionRepository` 启动时扫两层目录（子目录名即 userId）建索引，索引按 `(userId, sessionId)` 复合键隔离；`list/find/save/delete` 都带 userId 归属校验，跨用户查不到返回 **404 而非 403**；生成锁 `active` 的 key 也是复合键。保存时先写目标用户目录内的临时文件再 `ATOMIC_MOVE` 替换；删除会话删除对应文件并移出索引（生成中的会话不可删，返回 `409`）。文件里只有已提交的轮次。
+服务默认监听 `http://localhost:8080`；内置 `admin/admin` 仅在账号表为空时种子化，调用业务接口需先登录带上 `SESSION` cookie。`mvn test` 43 个测试全绿。
 
-### 图片对话
+### 快速验证
 
-`/api/chat/stream` 的 `image` 可选：`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组；无图时仍走纯文本字符串，完全向后兼容。图片只在本次请求携带，历史轮次只发文本标记（见上节）。
+```bash
+# 先登录，cookie 后续请求复用
+curl -c cookies.txt -X POST http://localhost:8080/login \
+  -d 'username=admin&password=admin'
 
----
+# 单轮对话
+curl -N -b cookies.txt -X POST http://localhost:8080/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"你好"}'
 
-## 技术栈
+# 多轮：先取会话列表，再用同一个 sessionId 续聊（历史由后端拼接）
+curl -b cookies.txt http://localhost:8080/api/chat/sessions
+curl -N -b cookies.txt -X POST http://localhost:8080/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"<UUID>","prompt":"接着刚才的说"}'
+```
 
-| 项 | 版本 / 选型 |
-| --- | --- |
-| 框架 | Spring Boot **2.7.18**（WebFlux，非 Spring MVC） |
-| 安全 | Spring Security **5.7**（`spring-boot-starter-security` → `SecurityWebFilterChain`） |
-| 响应式 | Project Reactor `Flux`（`reactor-core` 在 service 模块显式声明） |
-| 编译目标 | **Java 11**（`java.version=11`、`maven.compiler.release=11`） |
-| HTTP 客户端 | `WebClient`（`spring-boot-starter-webflux`） |
-| JSON | Jackson 2.13.x（由 Spring Boot 2.7 依赖管理，经 WebFlux starter 传递，未显式声明版本） |
-| 代码生成 | Lombok **1.18.48**（父 pom 显式指定并配置 annotation processor） |
-| 构建 | Maven 多模块，父 pom `packaging=pom` |
-| 上游模型 | 任意 OpenAI 兼容服务，当前配置为本地 Strata `/v1` |
-
-> 项目刻意锁定 Boot 2.7 + JDK 11 语法，以便部署到仍是 JDK 11 的机器。构建机可以使用更高版本 JDK（开发机为 JDK 25），但产物字节码与语法都按 11 处理。
+`-N` 必须加，否则 curl 会缓冲住流式输出。未登录时白名单之外的 `/api/**` 返回 401；`sessionId` 由调用方生成并复用，首个成功轮次才会写出会话文件。
 
 ---
 
@@ -76,14 +72,6 @@ flowchart TD
     IMPL --> DAO
     DAO --> SVC
 ```
-
-| 模块 | 职责 | 关键类 |
-| --- | --- | --- |
-| `fake-agent-service` | 对外契约与共享模型，不含业务实现 | `LlmService`、`ChatSessionService`、`AuthService` / `UserStore`、`CaseTaskService`、`SkillPromptService`，及 `ChatRequest` / `SingleChatRequest` / `ChatSession` / `ChatTurn` / `SessionSummary` 等 DTO |
-| `fake-agent-dao` | 本地会话文件与摘要索引、账号文件 | `FileSessionRepository`、`FileAccountRepository` |
-| `fake-agent-service-impl` | 服务实现、配置绑定、WebClient 声明 | `OpenAiCompatibleLlmService`、`ChatSessionServiceImpl`、`AuthServiceImpl`、`SecurityConfig` / `AuthContext`、`CaseTaskServiceImpl`、`SkillPromptServiceImpl`、`LlmProperties`、`WebClientConfig` |
-| `fake-agent-web` | Controller，只做入参校验与 `LlmChunk` → SSE 转换 | `ChatController`（含两个会话 GET）、`AuthController`、`CaseReviewController`、`CaseSupplementController` |
-| `fake-agent-app` | `SpringBootApplication`、`application.yml`、`skills/` 资源、可执行 jar | `FakeAgentApplication` |
 
 依赖方向严格由上层指向下层：`web` / `service-impl` 只依赖 `service` 的接口，`app` 负责组装。Controller 不拼提示词、不直接调模型。
 
@@ -109,17 +97,186 @@ sequenceDiagram
     W-->>C: SSE: message / reasoning … done
 ```
 
-关键设计：
+---
 
-- **`LlmService` 只有两个入口**：`streamChat(ChatRequest)` 用于多轮对话（按 `sessionId` 载入历史、支持图片，见「多轮会话与历史上下文」），`streamSingleChat(SingleChatRequest)` 用于纯单轮（不读写会话历史，供附录里的用例评审场景使用）。两者的 `profileName` 都是可选字段，为空时回退到 `llm.default-profile`。
-- **Controller 无业务逻辑**：只校验入参，把 `Flux<LlmChunk>` 映射成 `ServerSentEvent<String>`，并在末尾追加一条 `event: done`、`data: [DONE]`。
-- **单轮场景的提示词**放 `system` 角色、`user` 传空字符串，由 `SkillPromptServiceImpl` 从 classpath 读 `.md` 模板并用 `String.format` 填 `%s`；详见附录。
+## 技术栈
+
+| 项 | 版本 / 选型 |
+| --- | --- |
+| 框架 | Spring Boot **2.7.18**（WebFlux，非 Spring MVC） |
+| 安全 | Spring Security **5.7**（`spring-boot-starter-security` → `SecurityWebFilterChain`） |
+| 响应式 | Project Reactor `Flux`（`reactor-core` 在 service 模块显式声明） |
+| 编译目标 | **Java 11**（`java.version=11`、`maven.compiler.release=11`） |
+| HTTP 客户端 | `WebClient`（`spring-boot-starter-webflux`） |
+| JSON | Jackson 2.13.x（由 Spring Boot 2.7 依赖管理，经 WebFlux starter 传递，未显式声明版本） |
+| 代码生成 | Lombok **1.18.48**（父 pom 显式指定并配置 annotation processor） |
+| 构建 | Maven 多模块，父 pom `packaging=pom` |
+| 上游模型 | 任意 OpenAI 兼容服务，当前配置为本地 Strata `/v1` |
+
+> 项目刻意锁定 Boot 2.7 + JDK 11 语法，以便部署到仍是 JDK 11 的机器。构建机可以使用更高版本 JDK（开发机为 JDK 25），但产物字节码与语法都按 11 处理。
 
 ---
 
+## 目录结构
+
+```
+fake-agent/
+├── pom.xml                          # 父 pom：Boot 2.7.18、JDK 11、Lombok 版本与注解处理器
+├── AGENTS.md                        # 开发约定（对象类、语法、注入方式、Service 入参、模块结构）
+├── fake-agent-service/              # 接口 + model：LlmService / ChatSessionService / AuthService、
+│   └── src/main/java/com/fakeagent/{service,model/{dto,enums,llm}}/
+│                                    #   UserStore、CaseTaskService、SkillPromptService 与各类 DTO
+├── fake-agent-dao/                  # 本地文件仓储：FileSessionRepository、FileAccountRepository
+├── fake-agent-service-impl/         # 实现 + 配置：OpenAiCompatibleLlmService、ChatSessionServiceImpl、
+│   └── src/main/java/com/fakeagent/{service/impl,config}/
+│                                    #   AuthServiceImpl、SecurityConfig / AuthContext、WebClientConfig
+├── fake-agent-web/                  # Controller：Chat、Auth、CaseReview、CaseSupplement
+│   └── src/main/java/com/fakeagent/controller/
+└── fake-agent-app/
+    ├── src/main/java/com/fakeagent/FakeAgentApplication.java
+    └── src/main/resources/
+        ├── application.yml
+        └── skills/                  # 用例评审场景的提示词模板（.md）
+```
+
+---
+
+## 配置
+
+全部集中在 `fake-agent-app/src/main/resources/application.yml`，不需要额外的本地配置文件：
+
+```yaml
+server:
+  port: 8080
+
+spring:
+  codec:
+    max-in-memory-size: 8MB   # WebFlux 默认仅 256KB，图片转 base64 后会超出
+
+llm:
+  default-profile: case-review       # 未指定 profile 时使用的场景名
+  timeouts:                          # SSE 流式调用超时
+    connect: 10s                     # TCP 建连
+    response: 60s                    # 等第一个 SSE 事件（含首 token）
+    idle: 120s                       # 流中两次事件的最大间隔
+  profiles:
+    case-review:
+      base-url: http://127.0.0.1:47831/v1   # 以 /v1 结尾，不要拼 /chat/completions
+      api-key: yisi                          # 本地模型的占位 Key
+      model-name: qwen4-35b-a3b-ud-q4_k_xl
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `spring.codec.max-in-memory-size` | WebFlux 请求体缓冲上限，默认 256KB；图片对话需调大（如 `8MB`） |
+| `llm.default-profile` | 未显式指定 profile 时使用的配置名 |
+| `llm.timeouts.*` | `connect` / `response` / `idle` 三个 `Duration`（如 `10s`、`2m`），含义见附录「超时控制」 |
+| `fake-agent.chat.directory` | 会话根目录，默认 `~/.fake-agent/sessions`（其下按 userId 分子目录）；见「多轮会话」 |
+| `fake-agent.auth.directory` | 账号目录，默认 `~/.fake-agent`，内含 `users.json`；见「账号与鉴权」 |
+| `llm.profiles.<场景名>.base-url` | OpenAI 兼容服务根地址，代码会自动补 `/chat/completions` |
+| `llm.profiles.<场景名>.api-key` | 以 `Bearer <key>` 放入请求头 |
+| `llm.profiles.<场景名>.model-name` | 请求体 `model` 字段 |
+
+新增模型只需在 `profiles` 下加一组，并在 `LlmScenario` 枚举里增加对应值；调用方在 `ChatRequest.profileName` 或 `SingleChatRequest.profileName` 里指定场景名，留空则用 `llm.default-profile`。`LlmProperties.requireProfile(name)` 会在配置缺失、缺 `base-url` 或 `model-name` 时直接报错，避免运行时才失败。
+
+不想改文件时可用启动参数覆盖，例如：
+
+```bash
+java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
+  --llm.profiles.case-review.api-key=your-key \
+  --llm.profiles.case-review.base-url=http://127.0.0.1:47831/v1
+```
+
+> 提交到远端时 `api-key` 使用占位值；本地调试请改回真实 Key 或用上面的启动参数覆盖。
+
+---
+
+## 接口总表
+
+对话主接口为 `POST` + `application/json`，返回 `text/event-stream`；会话 GET / DELETE 与账号接口返回 JSON。
+
+| 接口 | 认证 | 说明 |
+| --- | --- | --- |
+| `POST /api/chat/stream` | 需登录 | 传 `prompt` 或 `image`；带 `sessionId` 续多轮；返回 SSE |
+| `GET /api/chat/sessions` | 需登录 | 当前用户会话列表：ID、标题、更新时间，按最近更新排序 |
+| `GET /api/chat/sessions/{id}` | 需登录 | 会话详情；跨用户 / 不存在返回 404 |
+| `DELETE /api/chat/sessions/{id}` | 需登录 | 删除会话文件与索引；生成中 409，重复删除幂等 |
+| `POST /api/auth/register` | 开放 | `{"username":"...","password":"..."}`；201，重名 409 |
+| `POST /login` | 开放 | 表单 `username/password`；200 + `SESSION` cookie，失败 401 |
+| `GET /api/auth/me` | 开放 | 已登录 200 用户信息（`userId` / `username` / `roles`，不含哈希），未登录 401 |
+| `PUT /api/auth/password` | 需登录 | `{"oldPassword":"...","newPassword":"..."}`；旧密码错 400，成功 200 |
+| `POST /api/auth/logout` | 开放 | 清除登录态；成功 200 |
+| `POST /api/case-review/stream` | 需登录 | 单轮用例评审，见附录 |
+| `POST /api/case-supplement/stream` | 需登录 | 单轮补充用例，见附录 |
+
+`/api/chat/stream` 的可选字段：`sessionId`（UUID）、`image`（见「图片对话」）、`profileName`（留空用 `llm.default-profile`）；`prompt` 或 `image` 至少一个，媒体类型非法或必填不满足返回 400。会话的读写与身份归属见下面两节。
+
+---
+
+## 账号与鉴权
+
+Spring Security（Boot 2.7 / Security 5.7）过滤链白名单仅 `/api/auth/register`、`/api/auth/me`、`/login`、`/api/auth/logout`，其余 `/api/**` 未登录一律返回 **401 + JSON**（不重定向）；`POST /login` 为表单编码，成功 200 并下发 `SESSION` cookie（HttpOnly、SameSite=Lax），失败 401。第一版关闭 CSRF，靠同源 + SameSite=Lax 兜底。身份由后端从 Reactor Context（`ReactiveSecurityContextHolder`）读取，请求体不带 userId。
+
+账号存 `~/.fake-agent/users.json`（`--fake-agent.auth.directory` 覆盖该目录），权限 `rw-------`，只存账号名 + BCrypt 哈希；`roles` 预留（admin 为 `ADMIN`、注册用户 `USER`，第一版不做接口级角色区分）。内置 `admin/admin` 仅在账号表为空时种子化一次，重启不覆盖已改密码。
+
+---
+
+## 多轮会话与历史上下文
+
+`POST /api/chat/stream` 带 `sessionId`（UUID）即启用会话，省略时是纯单轮、不读写历史。前端请求体只带 `sessionId` 与本轮 `prompt` / `image`；**身份由后端从 Reactor Context 读取，不来自请求体**，历史上下文也由后端从本地会话文件读取后拼进模型的 `messages`。
+
+- **裁剪**：`ChatSessionServiceImpl.history()` 从最近一轮往前累计，最多 20 轮、合计最多 32,000 个 UTF-16 字符（user + assistant 一并计数），超预算即停。历史轮只发文本，带图时降级为 `"[图片] " + prompt`；原图仍存于会话文件供页面恢复。
+- **落盘时机**：
+  - `streamTurn()` 用 `Flux.using` 按 `(userId, sessionId)` 复合键给同一会话加锁，重复生成返回 409；流过程中收集 `message` 分片。
+  - 正常完成且收到非空回答后才 `commit()` 追加 `ChatTurn`（含 `durationSeconds` 耗时）、更新时间并原子替换文件，之后 Controller 才追加 `done`。
+  - 异常、取消、上游未给完成信号（`requireCompletion`）或空回答都不写文件，避免半截回答污染历史。
+  - 标题取首条提问压空白后的前 40 个码点，纯图片会话为「图片聊天」。
+  - `ChatSessionService` 的 `list()` / `delete()` 返回 `Mono<List<SessionSummary>>` / `Mono<Void>`，`find()` / `streamTurn()` 内部从 Reactor Context 取 userId，接口参数列表不变。
+- **存储与隔离**：
+  - 默认 `~/.fake-agent/sessions/<userId>/<UUID>.json`，`--fake-agent.chat.directory` 指定根目录。
+  - `FileSessionRepository` 启动时扫两层目录（子目录名即 userId）建索引，索引按 `(userId, sessionId)` 复合键隔离；`list/find/save/delete` 都带 userId 归属校验，跨用户查不到返回 **404 而非 403**；生成锁 `active` 的 key 也是复合键。
+  - 保存时先写目标用户目录内的临时文件再 `ATOMIC_MOVE` 替换；删除会话删除对应文件并移出索引（生成中不可删，返回 409）。文件里只有已提交的轮次。
+
+---
+
+## 图片对话
+
+`/api/chat/stream` 的 `image` 可选：`data` 是纯 base64（不含 `data:` 前缀），`mediaType` 允许 `image/jpeg`（也接受非标准别名 `image/jpg`）/ `image/png` / `image/webp` / `image/gif`，其它类型返回 `400`。`image/jpg` 会被规范化成 `image/jpeg` 再拼 data URI（模型只认标准 MIME）。后端把图片转成 `data:<mediaType>;base64,<data>` 塞进 OpenAI 的 `image_url`，与 prompt 组成多模态 content 数组；无图时仍走纯文本字符串，完全向后兼容。图片只在本次请求携带，历史轮次只发文本标记。
+
+---
+
+## SSE 事件
+
+每个片段是一个 `ServerSentEvent<String>`，`data` 是**原始文本片段**，`event` 名为：
+
+| event | 含义 |
+| --- | --- |
+| `message` | 模型正式回答（`choices[0].delta.content`），前端只消费这个 |
+| `reasoning` | 模型思考过程（`reasoning_content`），前端默认不展示 |
+| `done` | 结束标记，`data: [DONE]` |
+
+示例：
+
+```
+event: message
+data: ## 结论
+
+event: message
+data: 存在问题
+
+event: done
+data: [DONE]
+```
+
+> 注意：Spring 5.3 的 `ServerSentEvent` 写入器在 `data:` 后不会额外补空格，token 自身的前导空格属于内容。消费端应保留 `data:` 之后的全部字符，不能 `trim()`，否则英文单词会粘连。
+
+---
+
+# 附录
+
 ## 流式输出原理
 
-上一节描述了「数据怎么流」，本节解释「为什么这样实现」。核心是三个响应式概念：**WebFlux / WebClient 的分工、`Flux` 操作符链、背压**。
+前面的「架构」给出了请求的数据流，本节解释「为什么这样实现」。核心是三个响应式概念：**WebFlux / WebClient 的分工、`Flux` 操作符链、背压**。
 
 ### WebFlux 与 WebClient：同一技术栈的两端
 
@@ -233,196 +390,25 @@ SSE 是长连接，如果上游发完数据却不关连接、或中途卡死，�
 
 ---
 
-## 目录结构
-
-```
-fake-agent/
-├── pom.xml                          # 父 pom：Boot 2.7.18、JDK 11、Lombok 版本与注解处理器
-├── AGENTS.md                        # 开发约定（对象类、语法、注入方式、Service 入参、模块结构）
-├── fake-agent-service/              # 接口 + model
-│   └── src/main/java/com/fakeagent/{service,model/{dto,enums,llm}}/
-├── fake-agent-dao/                  # 本地会话文件仓库
-├── fake-agent-service-impl/         # 实现 + 配置
-│   └── src/main/java/com/fakeagent/{service/impl,config}/
-├── fake-agent-web/                  # Controller
-│   └── src/main/java/com/fakeagent/controller/
-└── fake-agent-app/
-    ├── src/main/java/com/fakeagent/FakeAgentApplication.java
-    └── src/main/resources/
-        ├── application.yml
-        └── skills/                  # 用例评审场景的提示词模板（.md）
-```
-
----
-
-## 快速开始
-
-### 环境要求
-
-- JDK 11+（构建机可用更高版本，产物按 11 编译）
-- Maven 3.6+
-- 一个可用的 OpenAI 兼容模型服务，且 `/v1/chat/completions` 支持 `stream=true`
-
-### 构建与启动
-
-```bash
-cd fake-agent
-mvn clean package
-java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar
-```
-
-服务默认监听 `http://localhost:8080`；内置 `admin/admin` 仅在账号表为空时种子化，调用业务接口需先登录带上 `SESSION` cookie。`mvn test` 43 个测试全绿。
-
-### 快速验证
-
-```bash
-# 单轮对话
-curl -N -X POST http://localhost:8080/api/chat/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"你好"}'
-
-# 多轮：先取会话列表，再用同一个 sessionId 续聊（历史由后端拼接）
-curl http://localhost:8080/api/chat/sessions
-curl -N -X POST http://localhost:8080/api/chat/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"sessionId":"<UUID>","prompt":"接着刚才的说"}'
-```
-
-`-N` 必须加，否则 curl 会缓冲住流式输出。先 `POST /login`（表单 `username/password`，`-c/-b` 复用 `SESSION` cookie），未登录时 `/api/**` 返回 401。`sessionId` 由调用方生成并复用，首个成功轮次才会写出会话文件。
-
----
-
-## 配置
-
-全部集中在 `fake-agent-app/src/main/resources/application.yml`，不需要额外的本地配置文件：
-
-```yaml
-server:
-  port: 8080
-
-spring:
-  codec:
-    max-in-memory-size: 8MB   # WebFlux 默认仅 256KB，图片转 base64 后会超出
-
-llm:
-  default-profile: case-review       # 未指定 profile 时使用的场景名
-  timeouts:                          # SSE 流式调用超时
-    connect: 10s                     # TCP 建连
-    response: 60s                    # 等第一个 SSE 事件（含首 token）
-    idle: 120s                       # 流中两次事件的最大间隔
-  profiles:
-    case-review:
-      base-url: http://127.0.0.1:47831/v1   # 以 /v1 结尾，不要拼 /chat/completions
-      api-key: yisi                          # 本地模型的占位 Key
-      model-name: qwen4-35b-a3b-ud-q4_k_xl
-```
-
-| 字段 | 说明 |
-| --- | --- |
-| `spring.codec.max-in-memory-size` | WebFlux 请求体缓冲上限，默认 256KB；图片对话需调大（如 `8MB`） |
-| `llm.default-profile` | 未显式指定 profile 时使用的配置名 |
-| `llm.timeouts.*` | `connect` / `response` / `idle` 三个 `Duration`（如 `10s`、`2m`），含义见「超时控制」 |
-| `fake-agent.chat.directory` | 会话根目录，默认 `~/.fake-agent/sessions`（其下按 userId 分子目录）；见「多轮会话与历史上下文」 |
-| `fake-agent.auth.directory` | 账号目录，默认 `~/.fake-agent`，内含 `users.json`（账号名 + BCrypt 哈希、`rw-------`）；见「多轮会话与历史上下文」 |
-| `llm.profiles.<场景名>.base-url` | OpenAI 兼容服务根地址，代码会自动补 `/chat/completions` |
-| `llm.profiles.<场景名>.api-key` | 以 `Bearer <key>` 放入请求头 |
-| `llm.profiles.<场景名>.model-name` | 请求体 `model` 字段 |
-
-新增模型只需在 `profiles` 下加一组，并在 `LlmScenario` 枚举里增加对应值；调用方在 `ChatRequest.profileName` 或 `SingleChatRequest.profileName` 里指定场景名，留空则用 `llm.default-profile`。`LlmProperties.requireProfile(name)` 会在配置缺失、缺 `base-url` 或 `model-name` 时直接报错，避免运行时才失败。
-
-不想改文件时可用启动参数覆盖，例如：
-
-```bash
-java -jar fake-agent-app/target/fake-agent-app-0.0.1-SNAPSHOT.jar \
-  --llm.profiles.case-review.api-key=your-key \
-  --llm.profiles.case-review.base-url=http://127.0.0.1:47831/v1
-```
-
-> 提交到远端时 `api-key` 使用占位值；本地调试请改回真实 Key 或用上面的启动参数覆盖。
-
----
-
-## API 文档
-
-对话主接口为 `POST` + `application/json`，返回 `text/event-stream`；两个会话 GET 返回 JSON。Spring Security（Boot 2.7 / Security 5.7）过滤链白名单仅 `/api/auth/register`、`/api/auth/me`、`/login`、`/api/auth/logout`，其余 `/api/**` 未登录返回 **401 + JSON**（不重定向）；`POST /login` 为表单编码 `username/password`，成功 200 并下发 `SESSION` cookie（HttpOnly、SameSite=Lax），失败 401，第一版关闭 CSRF，靠同源 + SameSite=Lax 兜底。身份由后端从 Reactor Context 读取，请求体不带 userId。`/api/chat/stream` 的可选字段：`sessionId`（UUID，带上即启用多轮会话，历史由后端拼接）、`image`（见「图片对话」）、`profileName`（留空用 `llm.default-profile`）；必填不满足或媒体类型非法时返回 `400`，会话读写见「多轮会话与历史上下文」。
-
-| 接口 | 请求体 | 必填 / 状态 |
-| --- | --- | --- |
-| `POST /api/auth/register` | `{"username":"...","password":"..."}` | 开放；成功 201，重名 409 |
-| `POST /login` | 表单 `username/password` | 开放；成功 200 + `SESSION` cookie，失败 401 |
-| `GET /api/auth/me` | — | 开放；已登录 200 用户信息，未登录 401 |
-| `PUT /api/auth/password` | `{"oldPassword":"...","newPassword":"..."}` | 需登录（401）；旧密码错 400，成功 200 |
-| `POST /api/auth/logout` | — | 需登录（401）；成功 200 |
-| `/api/chat/stream` | `{"sessionId":"<UUID>","prompt":"...","image":{"data":"<base64>","mediaType":"image/png"},"profileName":"..."}` | `prompt` 或 `image` 至少一个；未登录 401 |
-| `/api/chat/sessions` | — | 仅当前用户会话；未登录 401 |
-| `/api/chat/sessions/{id}` | — | `{id}` 为 UUID，跨用户 / 不存在返回 404；未登录 401 |
-
-### SSE 事件
-
-每个片段是一个 `ServerSentEvent<String>`，`data` 是**原始文本片段**，`event` 名为：
-
-| event | 含义 |
-| --- | --- |
-| `message` | 模型正式回答（`choices[0].delta.content`），前端只消费这个 |
-| `reasoning` | 模型思考过程（`reasoning_content`），前端默认不展示 |
-| `done` | 结束标记，`data: [DONE]` |
-
-示例：
-
-```
-event: message
-data: ## 结论
-
-event: message
-data: 存在问题
-
-event: done
-data: [DONE]
-```
-
-> 注意：Spring 5.3 的 `ServerSentEvent` 写入器在 `data:` 后不会额外补空格，token 自身的前导空格属于内容。消费端应保留 `data:` 之后的全部字符，不能 `trim()`，否则英文单词会粘连。
-
----
-
 ## 开发约定
 
-完整规则见仓库根目录的 [AGENTS.md](./AGENTS.md)，摘要：
-
-1. 对象类用传统 `class`（禁用 `record`），必须同时带 Lombok 的 `@Data` / `@Builder` / `@AllArgsConstructor` / `@NoArgsConstructor`，实现 `Serializable` 并声明 `serialVersionUID = 1L`；
-2. 只用 JDK 11 及之前的语法；
-3. Bean 注入统一用 `@Autowired` 字段注入，不用构造器注入，字段不加 `final`；
-4. Service 接口方法接收外层请求对象，不拆成多个基础类型参数；
-5. 接口与方法必须有明确的 Javadoc，写清职责、参数、返回值与边界行为（见 AGENTS.md 第 5 条）；
-6. 固定五个 Maven 子模块，新增代码按职责放入对应模块。
-
-### 常见注意事项
-
-- **Lombok 注解处理器**：父 pom 的 `maven-compiler-plugin` 显式声明了 `annotationProcessorPaths`（1.18.48），因为新版本 JDK 下 Boot 2.7 默认管理的 Lombok 过旧会导致 getter/setter 不生成。
-- **`WebClient.Builder`**：`WebClientConfig` 显式声明该 Bean，避免在某些启动方式下拿不到 builder。
+完整规则见仓库根目录的 [AGENTS.md](./AGENTS.md)：对象类用 `class` + Lombok 四件套并实现 `Serializable`，仅用 JDK 11 语法，`@Autowired` 字段注入，Service 接口方法接收外层请求对象，接口与方法必须有明确 Javadoc，固定五个 Maven 子模块。另注意父 pom 显式声明 Lombok 注解处理器，`WebClient.Builder` 需显式声明为 Bean。
 
 ---
 
-## 附：用例评审场景
+## 用例评审场景
 
-一个附带的**单轮示例场景**，用来展示「skill 提示词模板 + 入参」的编排方式，不参与对话主链路。提示词放 `system` 角色、`user` 传空字符串；`SkillPromptServiceImpl` 从 classpath 读 `.md`，用 `String.format` 填 `%s`，`null` 一律转空字符串（评审模板 2 个占位符，补充模板 1 个）。模板在 `skills/` 下，读取走 `ClassPathResource`，**改完必须重新打包**才会生效。
+附带的**单轮示例场景**，展示「skill 提示词模板 + 入参」的编排方式，不参与对话主链路：提示词放 `system` 角色、`user` 传空字符串，由 `SkillPromptServiceImpl` 从 classpath 的 `.md` 模板用 `String.format` 填占位符（`null` 转空字符串），**改完模板必须重新打包**。
 
 | 接口 | 请求体 | 必填 |
 | --- | --- | --- |
-| `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent`（需求可选） |
+| `/api/case-review/stream` | `{"caseContent":"...","requirementContent":"..."}` | `caseContent` |
 | `/api/case-supplement/stream` | `{"reviewResult":"..."}` | `reviewResult` |
 
-`CaseTaskRequest` 是两者共用的 DTO，必填为空返回 `400`。评审按 8 个维度输出结论（规则见 `skills/case-review/references/review-rules.md`，核心判据是「新测试人员仅凭用例文字能否独立完成并验证出确定结果」）；补充用例要求输出「共补充测试用例 N 条」+ 一个 json 代码块 `{"total": N, "json": [...]}`，每条含 `testPointName` / `testContent` / `testProcess` / `condition` / `caseName` / `preCondition` / `steps` / `caseProperty` / `priority` / `testStage`，评审通过时为 `total: 0, json: []`。
-
-两个接口彼此独立，前端在评审结论流式结束后**自动**把整段结论作为 `reviewResult` 调用补充接口。它们是单轮任务、不进入聊天历史，且通过 `SingleChatRequest` 显式带上 `LlmScenario.CASE_REVIEW.getProfileName()`，不依赖 `llm.default-profile`。
-
-```bash
-curl -N -X POST http://localhost:8080/api/case-review/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"caseContent":"1 登录模块\n1.1 输入正确密码登录","requirementContent":"密码 8-20 位"}'
-```
+共用 DTO `CaseTaskRequest`，必填为空返回 400。评审按 8 个维度输出结论，核心判据是「新测试人员仅凭用例文字能否独立完成并验证出确定结果」；补充用例要求输出「共补充测试用例 N 条」+ 一个 json 代码块。两个接口彼此独立、单轮、不进入聊天历史，前端在评审结论流式结束后自动调用补充接口。
 
 ---
 
 ## 相关仓库
 
-- 前端：[`fake-agent-front`](../fake-agent-front/README.md) —— React 19 + Vite 7，提供对话界面与会话管理，另附用例评审工作台。
+前端：[`fake-agent-front`](../fake-agent-front/README.md) —— React 19 + Vite 7，提供对话界面与会话管理，另附用例评审工作台。
